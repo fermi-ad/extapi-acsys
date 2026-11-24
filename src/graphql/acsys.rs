@@ -36,6 +36,8 @@ use super::types as global;
 mod datastream;
 pub mod types;
 
+use datastream::DataReplyResult;
+
 #[cfg(test)]
 mod tests;
 
@@ -85,20 +87,20 @@ fn reading_to_reply(rdg: daq::ReadingReply) -> global::DataReply {
     }
 }
 
-fn xlat_reply(e: Result<daq::ReadingReply, Status>) -> global::DataReply {
+// Converts a gRPC `Result<ReadingReply, Status>` into our pipeline's
+// `Result<DataReply, Error>`. A transport-level `Status` returned by
+// the gRPC stream means the upstream connection has failed (and, in
+// practice, has already closed); we propagate it as a real GraphQL
+// error instead of fabricating an in-band `StatusReply` data point,
+// so that every stage downstream can detect the failure and shut
+// down cleanly instead of silently swallowing it.
+
+fn xlat_reply(e: Result<daq::ReadingReply, Status>) -> DataReplyResult {
     match e {
-        Ok(e) => reading_to_reply(e),
+        Ok(e) => Ok(reading_to_reply(e)),
         Err(e) => {
             warn!("channel error: {}", &e);
-            global::DataReply {
-                ref_id: -1,
-                data: vec![global::DataInfo {
-                    timestamp: now(),
-                    result: global::DataType::StatusReply(
-                        global::StatusReply { status: -1 },
-                    ),
-                }],
-            }
+            Err(Error::new(format!("device data channel error: {e}")))
         }
     }
 }
@@ -155,7 +157,7 @@ immediately or after a delay."]
             drfs.clone(),
         )
         .await
-        .unwrap()
+        .map_err(|e| Error::new(format!("{}", e).as_str()))?
         .into_inner();
 
         while let Some(reply) = s.next().await {
@@ -276,7 +278,7 @@ want to set."]
         let token = ctxt.data::<AuthInfo>()?.token();
         let now = tokio::time::Instant::now();
         let result = dpm::set_device(
-            ctxt.data::<Connection>().unwrap(),
+            ctxt.data::<Connection>()?,
             token,
             device.clone(),
             value.into(),
@@ -422,8 +424,16 @@ fn add_event(
 // The streams use Either combinators internally to avoid heap allocations,
 // but these are boxed at the public API boundary since async_graphql
 // requires concrete trait object types.
-type DataStream = Pin<Box<dyn Stream<Item = global::DataReply> + Send>>;
-type PlotStream = Pin<Box<dyn Stream<Item = types::PlotReplyData> + Send>>;
+//
+// Every item is a `Result`: a transport-level failure anywhere in the
+// underlying gRPC/HTTP pipeline surfaces as an `Err` item here, which
+// async_graphql turns into a real GraphQL error for the subscribed
+// client. The stream is expected to close (return `None`) on the very
+// next poll after yielding an `Err` -- see the `datastream` submodules
+// for the combinators that guarantee this.
+type DataStream = Pin<Box<dyn Stream<Item = DataReplyResult> + Send>>;
+type PlotReplyResult = Result<types::PlotReplyData, Error>;
+type PlotStream = Pin<Box<dyn Stream<Item = PlotReplyResult> + Send>>;
 
 struct TimeBounds {
     pub end: Option<f64>,
@@ -558,7 +568,7 @@ impl ACSysSubscriptions {
 
     async fn live_data(
         ctxt: &Context<'_>, drfs: &[String], start_time: f64,
-    ) -> Result<impl Stream<Item = global::DataReply> + Send + 'static + Unpin>
+    ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
         // Strip any source designation and append the once-immediate.
 
@@ -568,7 +578,7 @@ impl ACSysSubscriptions {
         // Make the gRPC data request to DPM.
 
         match dpm::acquire_devices(
-            ctxt.data::<Connection>().unwrap(),
+            ctxt.data::<Connection>()?,
             ctxt.data::<AuthInfo>()
                 .ok()
                 .and_then(AuthInfo::token)
@@ -579,16 +589,22 @@ impl ACSysSubscriptions {
         {
             Ok(s) => Ok(tokio_stream::StreamExt::filter_map(
                 s.into_inner(),
-                move |v| {
-                    let mut reply = xlat_reply(v);
-                    let idx = reply.data[..]
-                        .partition_point(|info| info.timestamp < start_time);
+                move |v| match xlat_reply(v) {
+                    // A transport-level error must be forwarded
+                    // immediately so the client sees it -- never
+                    // filtered out.
+                    Err(e) => Some(Err(e)),
+                    Ok(mut reply) => {
+                        let idx = reply.data[..].partition_point(|info| {
+                            info.timestamp < start_time
+                        });
 
-                    reply.data.drain(..idx);
-                    if reply.data.is_empty() {
-                        None
-                    } else {
-                        Some(reply)
+                        reply.data.drain(..idx);
+                        if reply.data.is_empty() {
+                            None
+                        } else {
+                            Some(Ok(reply))
+                        }
                     }
                 },
             )),
@@ -685,7 +701,7 @@ impl ACSysSubscriptions {
     #[instrument(name = "EPICS_ARCH", skip(device, start_time, end_time))]
     async fn epics_archived_data(
         device: &str, start_time: f64, end_time: f64,
-    ) -> Result<impl Stream<Item = global::DataReply> + Send + 'static + Unpin>
+    ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
         const BASE_URL: &str =
             "http://archiver1.fnal.gov:17668/retrieval/data/getData.json";
@@ -705,12 +721,45 @@ impl ACSysSubscriptions {
 
         let reader = BufReader::new(StreamReader::new(byte_stream));
 
-        let strm =
-            stream::unfold((reader, false), |(mut r, ready)| async move {
+        // Builds the terminal `(Err, next_state)` pair returned by the
+        // `unfold` closure below: logs `msg` and marks the unfold
+        // state as both past the seek phase and permanently errored,
+        // so the very next poll short-circuits to `None` without
+        // touching the (already broken) reader. This is shared by all
+        // three failure sites (seek I/O, object-extraction I/O, and
+        // JSON deserialization) to avoid repeating the log-and-wrap
+        // boilerplate three times.
+        fn fail<R>(
+            r: R, msg: String,
+        ) -> Option<(DataReplyResult, (R, bool, bool))> {
+            warn!("{msg}");
+            Some((Err(Error::new(msg)), (r, true, true)))
+        }
+
+        // Unfold state: the reader, whether the initial seek has
+        // completed, and whether a terminal error has already been
+        // emitted. Once `errored` is set, the very next poll returns
+        // `None` immediately without touching the (already broken)
+        // reader -- this gives every caller exactly one extra poll to
+        // observe the stream's closure after the `Err` item, matching
+        // the contract used by the other stages of this pipeline
+        // (`ArchiveStream`, `GroupScalars`, `EndOnDate`).
+        let strm = stream::unfold(
+            (reader, false, false),
+            |(mut r, ready, errored)| async move {
+                if errored {
+                    return None;
+                }
+
                 // SEEK PHASE: Only runs once
 
-                if !ready && Self::seek_to_data_array(&mut r).await.is_err() {
-                    return None;
+                if !ready
+                    && let Err(e) = Self::seek_to_data_array(&mut r).await
+                {
+                    return fail(
+                        r,
+                        format!("failed to read archiver response: {e}"),
+                    );
                 }
 
                 // PARSE PHASE: Extract one object from the array
@@ -718,22 +767,30 @@ impl ACSysSubscriptions {
                 match Self::extract_next_object(&mut r).await {
                     Ok(Some(bytes)) => {
                         match serde_json::from_slice::<ArchiverEvent>(&bytes) {
-                            Ok(item) => {
-                                Some((transform_event(item), (r, true)))
-                            }
-                            Err(e) => {
-                                error!(
-				    "failed to deserialize archiver data: {e}, offending bytes: {}",
-				    String::from_utf8_lossy(&bytes)
-				);
-                                None
-                            }
+                            Ok(item) => Some((
+                                Ok(transform_event(item)),
+                                (r, true, false),
+                            )),
+                            Err(e) => fail(
+                                r,
+                                format!(
+                                    "failed to deserialize archiver data: {e}, offending bytes: {}",
+                                    String::from_utf8_lossy(&bytes)
+                                ),
+                            ),
                         }
                     }
-                    _ => None,
+                    // End of the data array: a normal, successful
+                    // close -- not an error.
+                    Ok(None) => None,
+                    Err(e) => fail(
+                        r,
+                        format!("failed to read archiver response: {e}"),
+                    ),
                 }
-            })
-            .boxed();
+            },
+        )
+        .boxed();
 
         Ok(datastream::group_scalars::<500, _>(strm))
     }
@@ -743,7 +800,7 @@ impl ACSysSubscriptions {
     #[instrument(name = "ACNET_ARCH", skip(ctxt, device, start_time, end_time))]
     async fn archived_data(
         ctxt: &Context<'_>, device: &str, start_time: f64, end_time: f64,
-    ) -> Result<impl Stream<Item = global::DataReply> + Send + 'static + Unpin>
+    ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
         // If the device has a subscript, then the client wants
         // archived data for an array device. Due to quirks in the
@@ -767,7 +824,7 @@ impl ACSysSubscriptions {
         // Make the gRPC data request to DPM.
 
         match dpm::acquire_devices(
-            ctxt.data::<Connection>().unwrap(),
+            ctxt.data::<Connection>()?,
             ctxt.data::<AuthInfo>()
                 .ok()
                 .and_then(AuthInfo::token)
@@ -816,21 +873,30 @@ impl ACSysSubscriptions {
                 Some(false),
             )
             .await?;
-        // When an x-axis device is in play, a chunk may fail
-        // validation (bad status or a non-Scalar reading). `Step`
-        // lets the combinator chain below distinguish "not ready
-        // yet" from "ready to send" from "fatal error -- close the
-        // stream", since `filter_map` alone can only skip or forward
-        // an item and can't terminate the stream early.
+        // `Step` lets the combinator chain below distinguish "not
+        // ready yet" from "ready to send" from "fatal error -- close
+        // the stream after reporting it", since `filter_map` alone
+        // can only skip or forward an item and can't terminate the
+        // stream early. A fatal error can come from two places: the
+        // underlying `DataStream` itself yielding an `Err` (a
+        // transport-level failure), or the x-axis validation failing
+        // on a chunk we're otherwise ready to send. Either way we
+        // must emit exactly one `Err` to the client and then close
+        // the stream -- never silently stop.
 
         enum Step {
             Skip,
             Item(types::PlotReplyData),
-            Stop,
+            Error(Error),
         }
 
         let s = strm
-            .map(move |mut e: global::DataReply| {
+            .map(move |item: DataReplyResult| {
+                let mut e = match item {
+                    Err(err) => return Step::Error(err),
+                    Ok(e) => e,
+                };
+
                 // If the data consists of a single value that's a
                 // status, it gets moved to the packet level status
                 // field.
@@ -881,8 +947,12 @@ impl ACSysSubscriptions {
                         match Self::apply_x_axis(&mut temp, idx) {
                             Ok(()) => Step::Item(temp),
                             Err(msg) => {
-                                error!("x-axis channel error: {msg}");
-                                Step::Stop
+                                let err = Error::new(format!(
+                                    "x-axis channel error: {msg}"
+                                ));
+
+                                error!("{}", err.message);
+                                Step::Error(err)
                             }
                         }
                     } else {
@@ -892,11 +962,24 @@ impl ACSysSubscriptions {
                     Step::Skip
                 }
             })
-            .take_while(|step| future::ready(!matches!(step, Step::Stop)))
+            // `scan` lets us emit the terminal `Error` item itself
+            // (unlike `take_while`, which would drop it) and then
+            // suppress every subsequent poll so the stream closes
+            // cleanly afterward.
+            .scan(false, |done, step| {
+                if *done {
+                    return future::ready(None);
+                }
+                if matches!(step, Step::Error(_)) {
+                    *done = true;
+                }
+                future::ready(Some(step))
+            })
             .filter_map(|step| {
                 future::ready(match step {
-                    Step::Item(d) => Some(d),
-                    _ => None,
+                    Step::Item(d) => Some(Ok(d)),
+                    Step::Error(e) => Some(Err(e)),
+                    Step::Skip => None,
                 })
             });
 
@@ -1024,6 +1107,7 @@ impl ACSysSubscriptions {
             .data_opt::<AuthInfo>()
             .and_then(AuthInfo::token)
             .unwrap_or_default();
+
         // This is an empty reply. It is the starting point that is used
         // to accumulate when the event fires.
 
@@ -1075,104 +1159,140 @@ impl ACSysSubscriptions {
 
         #[rustfmt::skip]
         let strm = stream! {
-	    let mut event_time: Option<f64> = None;
-	    let mut outgoing = template.clone();
-	    let mut divisor = 0;
+            let mut event_time: Option<f64> = None;
+            let mut outgoing = template.clone();
+            let mut divisor = 0;
 
-	    // Infinitely loop until one of the streams has an error or
-	    // the client cancels the subscription.
+            // Infinitely loop until one of the streams has an error or
+            // the client cancels the subscription. Every exit path that
+            // isn't a plain client-driven cancellation first `yield`s an
+            // `Err` describing the failure, so the GraphQL client sees
+            // *why* the subscription ended instead of it just going
+            // silent.
 
-	    loop {
-		tokio::select! {
-		    opt_rdg = dev_data.next() => {
-			if let Some(mut rdg) = opt_rdg {
-			    outgoing.data[rdg.ref_id as usize].channel_data.append(&mut rdg.data)
-			} else {
-			    error!("data stream closed");
-			    break
-			}
-		    }
+            loop {
+                tokio::select! {
+                    opt_rdg = dev_data.next() => {
+                        match opt_rdg {
+                            Some(Ok(mut rdg)) => {
+                                outgoing
+                                    .data[rdg.ref_id as usize]
+                                    .channel_data
+                                    .append(&mut rdg.data)
+                            }
+                            Some(Err(e)) => {
+                                error!("data stream failed: {}", e.message);
+                                yield Err(e);
+                                break
+                            }
+                            None => {
+                                break
+                            }
+                        }
+                    }
 
-		    // If we receive a tclk event, we need to process our
-		    // accumulated data.
+                    // If we receive a tclk event, we need to process our
+                    // accumulated data.
 
-		    opt_ev = tclk.next() => {
-			if let Some(Ok(ei)) = opt_ev {
-			    let triggered = ei.event == (trigger_event as i32);
-			    let ts = ei.stamp.unwrap();
-			    let ts = ts.seconds as f64 + ts.nanos as f64
-				/ 1_000_000_000.0;
+                    opt_ev = tclk.next() => {
+                        if let Some(Ok(ei)) = opt_ev {
+                            let triggered = ei.event == (trigger_event as i32);
+                            let ts = ei.stamp.unwrap();
+                            let ts = ts.seconds as f64
+                                + ts.nanos as f64 / 1_000_000_000.0;
 
-			    // If the event time is `None`, we haven't seen
-			    // a trigger yet. In this case, we throw away
-			    // all the data with a timestamp less than this
-			    // clock's.
+                            // If the event time is `None`, we haven't seen
+                            // a trigger yet. In this case, we throw away
+                            // all the data with a timestamp less than this
+                            // clock's.
 
-			    if let Some(ev_ts) = event_time {
-			 if triggered || divisor == 0 {
-			     // Process the outgoing reply. Any data
-			     // with a timestamp later than `ts` is
-			     // saved in `remaining`.
+                            if let Some(ev_ts) = event_time {
+                                if triggered || divisor == 0 {
+                                    // Process the outgoing reply. Any data
+                                    // with a timestamp later than `ts` is
+                                    // saved in `remaining`.
 
-			     let mut remaining = template.clone();
+                                    let mut remaining = template.clone();
 
-			     Self::prep_outgoing(
-			  &mut remaining,
-			  &mut outgoing,
-			  ev_ts,
-			  ts
-			     );
+                                    Self::prep_outgoing(
+                                        &mut remaining,
+                                        &mut outgoing,
+                                        ev_ts,
+                                        ts
+                                    );
 
-			     // If an x-axis device was specified,
-			     // replace the timestamps of the other
-			     // channels with its scalar readings. A
-			     // validation failure here is fatal for
-			     // the subscription.
+                                    // If an x-axis device was specified,
+                                    // replace the timestamps of the other
+                                    // channels with its scalar readings. A
+                                    // validation failure here is fatal for
+                                    // the subscription -- surface it to the
+                                    // client instead of silently closing.
 
-			     if let Some(idx) = x_axis_index
-			  && let Err(msg) = Self::apply_x_axis(&mut outgoing, idx) {
-			      error!("x-axis channel error: {msg}");
-			      break
-			     }
+                                    if let Some(idx) = x_axis_index
+                                        && let Err(msg) = Self::apply_x_axis(&mut outgoing, idx) {
+                                        let err = Error::new(format!(
+                                            "x-axis channel error: {msg}"
+                                        ));
 
-			     // If there's any data ready to go out,
-			     // send it.
+                                        error!("{}", err.message);
+                                        yield Err(err);
+                                        break
+                                    }
 
-			     if outgoing
-			  .data
-			  .iter()
-			  .any(|v| !v.channel_data.is_empty()) {
-			  yield outgoing;
-			     }
+                                    // If there's any data ready to go out,
+                                    // send it.
 
-			     // The remaining data becomes the new,
-			     // outgoing reply.
+                                    if outgoing
+                                        .data
+                                        .iter()
+                                        .any(|v| !v.channel_data.is_empty()) {
+                                        yield Ok(outgoing);
+                                    }
 
-			     outgoing = remaining;
-				}
-			    } else {
-				Self::flush(&mut outgoing, ts)
-			    }
+                                    // The remaining data becomes the new,
+                                    // outgoing reply.
 
-			    // If it's our trigger event, update the time.
+                                    outgoing = remaining;
+                                }
+                            } else {
+                                Self::flush(&mut outgoing, ts)
+                            }
 
-			    if triggered {
-				event_time = Some(ts);
-			    }
+                            // If it's our trigger event, update the time.
 
-			    // If it's the 15 Hz event, update the divisor.
+                            if triggered {
+                                event_time = Some(ts);
+                            }
 
-			    if ei.event == 0x0f {
-				divisor = (divisor + 1) % 5;
-			    }
-			} else {
-			    error!("clock stream failed : {:?}", opt_ev);
-			    break
-			}
-		    }
-		}
-	    }
-	};
+                            // If it's the 15 Hz event, update the divisor.
+
+                            if ei.event == 0x0f {
+                                divisor = (divisor + 1) % 5;
+                            }
+                        } else {
+                            // A `Some(Err(status))` is a transport
+                            // failure; a `None` is the clock stream
+                            // closing unexpectedly. Either way the
+                            // subscription can no longer make
+                            // progress, so report it to the client.
+
+                            let err = match opt_ev {
+                                Some(Err(status)) => Error::new(format!(
+                                    "clock event stream failed: {status}"
+                                )),
+                                _ => Error::new(
+                                    "clock event stream closed unexpectedly"
+                                ),
+                            };
+
+                            error!("{}", err.message);
+                            yield Err(err);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
 
         Ok(Box::pin(strm) as PlotStream)
     }
@@ -1301,10 +1421,18 @@ live data."]
             }
 
             // Modify incoming DataReplies by updating their ref IDs.
+            // An `Err` item carries no `ref_id` to rewrite and must be
+            // passed through untouched so the failure still reaches
+            // the client.
 
-            Some(tokio_stream::StreamExt::map(streams, |mut v| {
-                v.1.ref_id = v.0;
-                v.1
+            Some(tokio_stream::StreamExt::map(streams, |(id, result)| {
+                match result {
+                    Ok(mut reply) => {
+                        reply.ref_id = id;
+                        Ok(reply)
+                    }
+                    Err(e) => Err(e),
+                }
             }))
         } else {
             None
