@@ -2,7 +2,12 @@ use async_graphql::{
     ID, InputObject, OneofObject, Result, SimpleObject, Union,
 };
 
-use super::page_error;
+use crate::g_rpc::proto::services::parameter_page::v1 as proto;
+
+use super::{
+    page_error,
+    store::{StoreError, StoreResult},
+};
 
 #[derive(Clone, Debug, PartialEq, SimpleObject)]
 pub(in crate::graphql) struct ParameterPage {
@@ -13,6 +18,7 @@ pub(in crate::graphql) struct ParameterPage {
 }
 
 impl ParameterPage {
+    #[cfg(test)]
     pub(super) fn new(
         id: ID, revision: String, input: ParameterPageInput,
     ) -> Self {
@@ -232,6 +238,149 @@ impl From<ParameterPageEntryInput> for ParameterPageEntry {
             }
             ParameterPageEntryInput::Comment(comment) => Self::Comment(comment),
             ParameterPageEntryInput::Mult(mult) => Self::Mult(mult),
+        }
+    }
+}
+
+impl From<ParameterPageInput> for proto::PageContent {
+    fn from(page: ParameterPageInput) -> Self {
+        Self {
+            title: page.title,
+            sub_systems: page
+                .sub_systems
+                .into_iter()
+                .map(|system| proto::SubSystem {
+                    title: system.title,
+                    tabs: system
+                        .tabs
+                        .into_iter()
+                        .map(|tab| proto::Tab {
+                            title: tab.title,
+                            sub_pages: tab
+                                .sub_pages
+                                .into_iter()
+                                .map(|sub_page| proto::SubPage {
+                                    title: sub_page.title,
+                                    entries: sub_page
+                                        .entries
+                                        .into_iter()
+                                        .map(Into::into)
+                                        .collect(),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<ParameterPageEntryInput> for proto::Entry {
+    fn from(entry: ParameterPageEntryInput) -> Self {
+        use ParameterPageEntryInput::{Comment, Mult, Parameter};
+        use proto::entry::Kind;
+        let kind = match entry {
+            Comment(comment) => {
+                Kind::Comment(proto::CommentEntry { text: comment.text })
+            }
+            Parameter(parameter) => Kind::Parameter(proto::ParameterEntry {
+                drf: parameter.drf,
+                label: parameter.label,
+                proportion: Some(parameter.proportion),
+                is_acnet: Some(parameter.is_acnet),
+            }),
+            Mult(mult) => Kind::Mult(proto::MultEntry {
+                number_of_entries: mult.number_of_entries,
+                description: mult.description,
+            }),
+        };
+        Self { kind: Some(kind) }
+    }
+}
+
+impl TryFrom<proto::Page> for ParameterPage {
+    type Error = StoreError;
+
+    fn try_from(page: proto::Page) -> StoreResult<Self> {
+        if page.id.is_empty() || page.revision.is_empty() {
+            return Err(StoreError::Backend(
+                "Page response is missing ID or revision".into(),
+            ));
+        }
+        let content = page.content.ok_or_else(|| {
+            StoreError::Backend("Page response is missing content".into())
+        })?;
+        let sub_systems = content
+            .sub_systems
+            .into_iter()
+            .map(|system| {
+                let tabs = system
+                    .tabs
+                    .into_iter()
+                    .map(|tab| {
+                        let sub_pages = tab
+                            .sub_pages
+                            .into_iter()
+                            .map(|sub_page| {
+                                let entries = sub_page
+                                    .entries
+                                    .into_iter()
+                                    .map(TryInto::try_into)
+                                    .collect::<StoreResult<_>>()?;
+                                Ok(ParameterPageSubPage {
+                                    title: sub_page.title,
+                                    entries,
+                                })
+                            })
+                            .collect::<StoreResult<_>>()?;
+                        Ok(ParameterPageTab {
+                            title: tab.title,
+                            sub_pages,
+                        })
+                    })
+                    .collect::<StoreResult<_>>()?;
+                Ok(ParameterPageSubSystem {
+                    title: system.title,
+                    tabs,
+                })
+            })
+            .collect::<StoreResult<_>>()?;
+        Ok(Self {
+            id: ID::from(page.id),
+            revision: page.revision,
+            title: content.title,
+            sub_systems,
+        })
+    }
+}
+
+impl TryFrom<proto::Entry> for ParameterPageEntry {
+    type Error = StoreError;
+
+    fn try_from(entry: proto::Entry) -> StoreResult<Self> {
+        use proto::entry::Kind;
+        match entry.kind {
+            Some(Kind::Comment(comment)) => {
+                Ok(Self::Comment(ParameterPageCommentEntry {
+                    text: comment.text,
+                }))
+            }
+            Some(Kind::Parameter(parameter)) => {
+                Ok(Self::Parameter(ParameterPageParameterEntry {
+                    drf: parameter.drf,
+                    label: parameter.label,
+                    proportion: parameter.proportion.unwrap_or(1.0),
+                    is_acnet: parameter.is_acnet.unwrap_or(true),
+                }))
+            }
+            Some(Kind::Mult(mult)) => Ok(Self::Mult(ParameterPageMultEntry {
+                number_of_entries: mult.number_of_entries,
+                description: mult.description,
+            })),
+            None => Err(StoreError::Backend(
+                "Page response entry is missing its kind".into(),
+            )),
         }
     }
 }

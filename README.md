@@ -38,6 +38,7 @@ The following variables exist for configuring the service at runtime:
 - `GRAPHQL_PORT` -> Port for clients to connect via GraphQL to this service
 - `GRPC_ALARMS_DB_HOST` -> Hostname for the Alarms DB Access gRPC service
 - `GRPC_ALARMS_SERVICE_HOST` -> Hostname for the Alarms gRPC service
+- `PARAMETER_PAGE_GRPC_HOST` -> URL of the parameter page gRPC service
 - `MI8_AUTOTUNE_GRPC_HOST` -> Hostname for the MI8 Autotune gRPC service
 - `REQUIRED_UPSTREAMS` -> Optional comma-separated list of upstreams that must be configured for the service to start (see below)
 - `RUST_LOG` -> The default logging environment variable from Rust. Can be configured to log specific crates/modules at different levels from the global default.
@@ -72,11 +73,15 @@ To keep fail-fast behavior for upstreams a deployment cannot run without, list t
 REQUIRED_UPSTREAMS=devdb,unr,clock
 ```
 
-Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`, `blm`, `clock`, `devdb`, `mi8_autotune`, `tlg`, `unr`, `wscan`. If any listed upstream is missing, the service logs every missing variable and exits with a non-zero status. An unknown key is also a startup error, so a typo cannot silently drop a requirement. Unset or blank means nothing is required.
+Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`, `blm`, `clock`, `devdb`, `mi8_autotune`, `parameter_page`, `tlg`, `unr`, `wscan`. If any listed upstream is missing, the service logs every missing variable and exits with a non-zero status. An unknown key is also a startup error, so a typo cannot silently drop a requirement. Unset or blank means nothing is required.
 
 ### Parameter pages
 
-`/parameter-page` uses an in-memory store. Use one gateway replica for API testing. Each process has its own page directory, and restarting it clears all saved pages. The prototype store accepts requests without checking caller permissions or applying storage quotas.
+`/parameter-page` calls the shared Parameter Page gRPC service. Set `PARAMETER_PAGE_GRPC_HOST` to the in-cluster gRPC URL, for example `http://parameter-page-service:50051`. The GraphQL route stays mounted and returns `FEATURE_DISABLED` when the upstream is missing.
+
+The gateway forwards a caller bearer token when present. For requests without one, it authenticates upstream using the gateway's `SERVICE_TOKEN_FILE`. Configure the service's JWT validator to trust the gateway token and caller tokens.
+
+The gRPC service runs one in-memory replica, so restarting it clears the directory. Configure the gRPC service before switching the gateway to it.
 
 `parameterPages` returns page IDs and titles ordered by title and then ID. `parameterPage(id:)` returns the full page or `null` for an unknown ID.
 

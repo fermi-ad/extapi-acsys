@@ -1,8 +1,12 @@
-use std::{collections::HashMap, future::Future};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::future::Future;
 
 use async_graphql::ID;
 use rust_grpc_lib::auth::ForwardedToken;
+#[cfg(test)]
 use tokio::sync::RwLock;
+#[cfg(test)]
 use uuid::Uuid;
 
 use super::{ParameterPage, ParameterPageInput, ParameterPageSummary};
@@ -11,6 +15,11 @@ use super::{ParameterPage, ParameterPageInput, ParameterPageSummary};
 pub(in crate::graphql) enum StoreError {
     NotFound,
     Conflict,
+    Disabled,
+    InvalidInput(String),
+    Unauthenticated,
+    Forbidden,
+    Backend(String),
 }
 
 pub(in crate::graphql) type StoreResult<T> = Result<T, StoreError>;
@@ -40,11 +49,13 @@ pub(in crate::graphql) trait ParameterPageStore:
     ) -> impl Future<Output = StoreResult<ID>> + Send;
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(in crate::graphql) struct InMemoryParameterPageStore {
     pages: RwLock<HashMap<ID, ParameterPage>>,
 }
 
+#[cfg(test)]
 impl ParameterPageStore for InMemoryParameterPageStore {
     async fn list(
         &self, _token: ForwardedToken,
@@ -102,6 +113,7 @@ impl ParameterPageStore for InMemoryParameterPageStore {
     }
 }
 
+#[cfg(test)]
 fn matching_page<'a>(
     pages: &'a mut HashMap<ID, ParameterPage>, id: &ID, expected_revision: &str,
 ) -> StoreResult<&'a mut ParameterPage> {

@@ -472,9 +472,10 @@ impl SiteBuilder {
 // Creates the web site for the various GraphQL APIs.
 //
 // A route is mounted only when the upstream(s) it needs are configured. The
-// ACSys, BBM, FaaS, and parameter-page routes need no configuration and are
-// always mounted (ACSys's DevDB- and clock-backed fields still return a
-// FEATURE_DISABLED error when those upstreams are missing). The alarms route
+// ACSys, BBM, FaaS, and parameter-page routes are
+// always mounted. Parameter-page reports FEATURE_DISABLED when its upstream is missing.
+// ACSys's DevDB- and clock-backed fields still return a
+// FEATURE_DISABLED error when those upstreams are missing. The alarms route
 // is mounted when either of its gRPC upstreams is available; its other
 // resolvers report FEATURE_DISABLED individually.
 //
@@ -550,7 +551,9 @@ async fn create_site(cfg: Arc<ExtapiGlobalConfig>) -> Router {
             true,
             || {
                 create_parameter_page_router(Arc::new(
-                    parameter_page::InMemoryParameterPageStore::default(),
+                    parameter_page::GrpcParameterPageStore::new(
+                        &cfg.parameter_page,
+                    ),
                 ))
             },
         )
@@ -874,7 +877,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parameter_page_route_serves_an_empty_directory_on_startup() {
+    async fn parameter_page_route_reports_a_missing_grpc_upstream() {
         let mut site = create_site(Arc::new(get_test_config())).await;
 
         assert_eq!(
@@ -896,9 +899,10 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({ "data": { "parameterPages": [] } }),
+            payload["errors"][0]["extensions"]["code"],
+            "FEATURE_DISABLED"
         );
     }
 

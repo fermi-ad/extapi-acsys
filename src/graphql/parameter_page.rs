@@ -2,14 +2,18 @@ use std::sync::Arc;
 
 use async_graphql::{Context, Error, ErrorExtensions, ID, Object, Result};
 
+mod grpc;
 mod store;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
+pub(super) use grpc::GrpcParameterPageStore;
+#[cfg(test)]
+use store::InMemoryParameterPageStore;
+pub(super) use store::ParameterPageStore;
 use store::StoreError;
-pub(super) use store::{InMemoryParameterPageStore, ParameterPageStore};
 use types::{ParameterPage, ParameterPageInput, ParameterPageSummary};
 
 use super::auth_handlers::forwarded_token;
@@ -82,6 +86,24 @@ impl From<StoreError> for Error {
                 "CONFLICT",
                 "The parameter page changed. Reload it before trying again.",
             ),
+            StoreError::Disabled => page_error(
+                "FEATURE_DISABLED",
+                "The Parameter pages feature is not available in this deployment.",
+            ),
+            StoreError::InvalidInput(message) => {
+                page_error("BAD_USER_INPUT", &message)
+            }
+            StoreError::Unauthenticated => page_error(
+                "UNAUTHENTICATED",
+                "Authentication is required to access parameter pages.",
+            ),
+            StoreError::Forbidden => page_error(
+                "FORBIDDEN",
+                "Access to parameter pages is not permitted.",
+            ),
+            StoreError::Backend(detail) => {
+                super::errors::handle_graphql_error(detail)
+            }
         }
     }
 }
