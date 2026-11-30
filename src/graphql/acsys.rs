@@ -54,26 +54,45 @@ fn now() -> f64 {
 
 // Converts a gRPC proto::ReadingReply structure into a GraphQL
 // global::DataReply object.
+//
+// This can fail: a reading's `data` payload may carry a device type
+// that `DataType::try_from` doesn't (yet) translate, or a reading may
+// be missing its timestamp entirely. Both are malformed-payload
+// conditions from the upstream service, not bugs we can recover from
+// locally, so we report them as a `DataReplyResult::Err` instead of
+// panicking the whole subscription task (as a `.unwrap()` would).
 
-fn reading_to_reply(rdg: daq::ReadingReply) -> global::DataReply {
+fn reading_to_reply(rdg: daq::ReadingReply) -> DataReplyResult {
     match rdg.value {
-        Some(reading_reply::Value::Readings(rdgs)) => global::DataReply {
-            ref_id: rdg.index as i32,
-            data: rdgs
+        Some(reading_reply::Value::Readings(rdgs)) => {
+            let ref_id = rdg.index as i32;
+            let data = rdgs
                 .reading
                 .into_iter()
-                .map(|v| global::DataInfo {
-                    timestamp: v
+                .map(|v| {
+                    let timestamp = v
                         .timestamp
                         .map(|v| {
                             v.seconds as f64 + v.nanos as f64 / 1_000_000_000.0
                         })
-                        .unwrap(),
-                    result: v.data.map(|v| v.try_into()).unwrap().unwrap(),
+                        .ok_or_else(|| {
+                            Error::new("reading is missing a timestamp")
+                        })?;
+                    let result: global::DataType = v
+                        .data
+                        .ok_or_else(|| Error::new("reading has no data"))?
+                        .try_into()
+                        .map_err(|e: std::io::Error| {
+                            Error::new(e.to_string())
+                        })?;
+
+                    Ok(global::DataInfo { timestamp, result })
                 })
-                .collect(),
-        },
-        Some(reading_reply::Value::Status(status)) => global::DataReply {
+                .collect::<Result<Vec<_>, Error>>()?;
+
+            Ok(global::DataReply { ref_id, data })
+        }
+        Some(reading_reply::Value::Status(status)) => Ok(global::DataReply {
             ref_id: rdg.index as i32,
             data: vec![global::DataInfo {
                 timestamp: now(),
@@ -82,8 +101,8 @@ fn reading_to_reply(rdg: daq::ReadingReply) -> global::DataReply {
                         as i16,
                 }),
             }],
-        },
-        None => unreachable!(),
+        }),
+        None => Err(Error::new("DPM reply is missing its value payload")),
     }
 }
 
@@ -93,11 +112,13 @@ fn reading_to_reply(rdg: daq::ReadingReply) -> global::DataReply {
 // practice, has already closed); we propagate it as a real GraphQL
 // error instead of fabricating an in-band `StatusReply` data point,
 // so that every stage downstream can detect the failure and shut
-// down cleanly instead of silently swallowing it.
+// down cleanly instead of silently swallowing it. A malformed-but-
+// successfully-received reply is handled the same way via
+// `reading_to_reply`.
 
 fn xlat_reply(e: Result<daq::ReadingReply, Status>) -> DataReplyResult {
     match e {
-        Ok(e) => Ok(reading_to_reply(e)),
+        Ok(e) => reading_to_reply(e),
         Err(e) => {
             warn!("channel error: {}", &e);
             Err(Error::new(format!("device data channel error: {e}")))
@@ -165,7 +186,7 @@ immediately or after a delay."]
                 Ok(reply) => {
                     let index = reply.index as usize;
 
-                    results[index] = reading_to_reply(reply);
+                    results[index] = reading_to_reply(reply)?;
 
                     remaining.remove(&index);
                     if remaining.is_empty() {
@@ -1196,10 +1217,17 @@ impl ACSysSubscriptions {
 
                     opt_ev = tclk.next() => {
                         if let Some(Ok(ei)) = opt_ev {
+                            let Some(stamp) = ei.stamp else {
+                                let err = Error::new(
+                                    "clock event is missing its timestamp"
+                                );
+                                error!("{}", err.message);
+                                yield Err(err);
+                                break
+                            };
                             let triggered = ei.event == (trigger_event as i32);
-                            let ts = ei.stamp.unwrap();
-                            let ts = ts.seconds as f64
-                                + ts.nanos as f64 / 1_000_000_000.0;
+                            let ts = stamp.seconds as f64
+                                + stamp.nanos as f64 / 1_000_000_000.0;
 
                             // If the event time is `None`, we haven't seen
                             // a trigger yet. In this case, we throw away
