@@ -6,6 +6,7 @@ mod datachannel;
 mod datamerge;
 mod endondate;
 mod groupscalars;
+mod reconnectlive;
 mod shutdown;
 
 pub use archivestream::as_archive_stream;
@@ -13,6 +14,7 @@ pub use datachannel::DataChannel;
 pub use datamerge::merge;
 pub use endondate::end_stream_at;
 pub use groupscalars::group_scalars;
+pub use reconnectlive::reconnect_live;
 pub use shutdown::with_shutdown;
 
 // The item type carried by every stage of the accelerator-data pipeline.
@@ -26,4 +28,12 @@ pub use shutdown::with_shutdown;
 // keep polling an inner stream after that stream has produced one --
 // doing so would leak the (already-closed) upstream resource and hide
 // the failure from the client.
+//
+// The one deliberate exception is the live-data leg itself: before an
+// upstream failure there becomes an `Err` that reaches this shared
+// item type, `reconnect_live` is given one chance to transparently
+// reconnect (after a short delay) and keep the data flowing. Once an
+// `Err` has been produced by that stage (or any other), the "exactly
+// one terminal item, no further polling" contract described above
+// applies as usual.
 pub(crate) type DataReplyResult = Result<global::DataReply, Error>;

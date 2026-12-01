@@ -1,4 +1,4 @@
-use std::{collections::HashSet, pin::Pin, sync::Arc};
+use std::{collections::HashSet, pin::Pin, sync::Arc, time::Duration};
 
 use async_graphql::{Context, Error, Object, Result, Subscription};
 use async_stream::stream;
@@ -452,6 +452,15 @@ fn add_event(
 // client. The stream is expected to close (return `None`) on the very
 // next poll after yielding an `Err` -- see the `datastream` submodules
 // for the combinators that guarantee this.
+//
+// The one exception is the live-data leg of `accelerator_data`: a
+// transport interruption there (e.g. the DPM gRPC service being
+// restarted) is first given one chance to transparently reconnect
+// (see `datastream::reconnect_live`, wired up in `live_data`) before
+// it becomes a client-visible `Err`. This avoids forcing the GraphQL
+// client to retry the whole subscription -- and, for a request whose
+// `startTime` was in the past, re-fetching all the archived data --
+// just because the live stream hiccuped.
 type DataStream = Pin<Box<dyn Stream<Item = DataReplyResult> + Send>>;
 type PlotReplyResult = Result<types::PlotReplyData, Error>;
 type PlotStream = Pin<Box<dyn Stream<Item = PlotReplyResult> + Send>>;
@@ -581,33 +590,35 @@ fn transform_event(event: ArchiverEvent) -> global::DataReply {
     }
 }
 
+// How long to wait, after the live-data gRPC stream is interrupted
+// (e.g. the DPM service was restarted), before attempting to
+// reconnect. This gives the restarting service a brief moment to
+// come back up before the retry is attempted.
+
+const LIVE_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+
 // Private methods used by subscriptions.
 
 impl ACSysSubscriptions {
-    // Returns a stream of live data for a list of devices. If an
-    // end-time is specified, the stream will end once it is reached.
+    // Makes a single gRPC request to DPM for live data on the given
+    // (already source-stripped) DRF strings and wraps the resulting
+    // stream with the same translation/timestamp-filtering logic used
+    // by every connection attempt. This is shared, verbatim, by both
+    // the initial connection and every reconnect attempt made by
+    // `reconnect_live` -- keeping the "how do we talk to DPM" logic in
+    // exactly one place regardless of which attempt is in flight.
+    //
+    // Takes its arguments by value (rather than borrowing from the
+    // GraphQL `Context`) so it can be called again, independently,
+    // from inside a `'static` reconnect closure after the original
+    // request has returned.
 
-    async fn live_data(
-        ctxt: &Context<'_>, drfs: &[String], start_time: f64,
+    async fn connect_live(
+        conn: Connection, token: Option<String>, drfs: Vec<String>,
+        start_time: f64,
     ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
-        // Strip any source designation and append the once-immediate.
-
-        let processed_drfs: Vec<_> =
-            drfs.iter().map(|v| strip_source(v).into()).collect();
-
-        // Make the gRPC data request to DPM.
-
-        match dpm::acquire_devices(
-            ctxt.data::<Connection>()?,
-            ctxt.data::<AuthInfo>()
-                .ok()
-                .and_then(AuthInfo::token)
-                .as_ref(),
-            processed_drfs,
-        )
-        .await
-        {
+        match dpm::acquire_devices(&conn, token.as_ref(), drfs).await {
             Ok(s) => Ok(tokio_stream::StreamExt::filter_map(
                 s.into_inner(),
                 move |v| match xlat_reply(v) {
@@ -631,6 +642,57 @@ impl ACSysSubscriptions {
             )),
             Err(e) => Err(Error::new(format!("{}", e))),
         }
+    }
+
+    // Returns a stream of live data for a list of devices. If an
+    // end-time is specified, the stream will end once it is reached.
+    //
+    // The returned stream transparently survives a single
+    // interruption of the underlying gRPC connection (see
+    // `datastream::reconnect_live`): on disconnect it waits
+    // `LIVE_RECONNECT_DELAY` and re-issues the DPM request via
+    // `connect_live`. If that reconnect succeeds, the client never
+    // sees an error and the retry allowance is restored for the next
+    // disconnect; if it fails, the client sees exactly one terminal
+    // GraphQL error.
+
+    async fn live_data(
+        ctxt: &Context<'_>, drfs: &[String], start_time: f64,
+    ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
+    {
+        // Strip any source designation and append the once-immediate.
+
+        let processed_drfs: Vec<_> =
+            drfs.iter().map(|v| strip_source(v).into()).collect();
+
+        // Clone the pieces of request-scoped state that the reconnect
+        // closure will need so it doesn't have to borrow from `ctxt`
+        // (which won't outlive this call).
+
+        let conn = ctxt.data::<Connection>()?.clone();
+        let token = ctxt.data::<AuthInfo>().ok().and_then(AuthInfo::token);
+
+        let initial = Self::connect_live(
+            conn.clone(),
+            token.clone(),
+            processed_drfs.clone(),
+            start_time,
+        )
+        .await?;
+
+        Ok(datastream::reconnect_live(
+            initial,
+            LIVE_RECONNECT_DELAY,
+            move || {
+                let conn = conn.clone();
+                let token = token.clone();
+                let drfs = processed_drfs.clone();
+
+                async move {
+                    Self::connect_live(conn, token, drfs, start_time).await
+                }
+            },
+        ))
     }
 
     // Reads a chunked HTTP response until it finds the "data" key.
