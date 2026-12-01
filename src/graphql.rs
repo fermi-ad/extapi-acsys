@@ -23,7 +23,9 @@ use std::{
     fmt::Write as _,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
@@ -74,7 +76,9 @@ fn base_page(links: &[Link]) -> String {
 
 // Creates the portion of the site map that handles the ACSys GraphQL API.
 
-async fn create_acsys_router(global_config: Arc<ExtapiGlobalConfig>) -> Router {
+async fn create_acsys_router(
+    global_config: Arc<ExtapiGlobalConfig>, shutdown: CancellationToken,
+) -> Router {
     const Q_ENDPOINT: &str = "/acsys";
     const S_ENDPOINT: &str = "/acsys/s";
 
@@ -89,6 +93,10 @@ async fn create_acsys_router(global_config: Arc<ExtapiGlobalConfig>) -> Router {
             .expect("couldn't make connection to DPM"),
     )
     .data(global_config)
+    // Lets active subscriptions detect a process shutdown and report
+    // one final, helpful GraphQL error to the client instead of just
+    // having their WebSocket connection silently severed.
+    .data(shutdown)
     .finish();
 
     let graphiql = axum::response::Html(
@@ -481,9 +489,11 @@ impl SiteBuilder {
 // Resolvers in routes gated on a single upstream (BLM, DevDB, MI8 Autotune, TLG, UNR,
 // wire scanner) still call `require()`. That check cannot fail while the
 // route is gated, but keeps them safe if the mounting rules change.
-async fn create_site(cfg: Arc<ExtapiGlobalConfig>) -> Router {
+async fn create_site(
+    cfg: Arc<ExtapiGlobalConfig>, shutdown: CancellationToken,
+) -> Router {
     // Built up front because `mount` takes a synchronous builder.
-    let acsys = create_acsys_router(Arc::clone(&cfg)).await;
+    let acsys = create_acsys_router(Arc::clone(&cfg), shutdown).await;
 
     SiteBuilder::new()
         .mount(
@@ -581,6 +591,45 @@ async fn create_site(cfg: Arc<ExtapiGlobalConfig>) -> Router {
         .finish()
 }
 
+// Waits for a termination signal from the environment: Ctrl-C
+// (SIGINT), or -- on Unix -- SIGTERM, which is what container
+// orchestrators and `systemd`/`init` send when stopping the service.
+// Returns once either signal is received so the caller can begin a
+// graceful shutdown.
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl-C signal handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        )
+        .expect("failed to install SIGTERM signal handler")
+        .recv()
+        .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+// How long active connections (including open subscriptions) are
+// given to finish up after a shutdown signal is received. ACSys
+// subscriptions use this time to report a helpful, final GraphQL
+// error via `with_shutdown()` before the connection is forcibly
+// closed.
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
+
 // Starts the web server that receives GraphQL queries. The
 // configuration of the server is pulled together by obtaining
 // configuration information from the submodules. All accesses are
@@ -600,18 +649,50 @@ pub async fn start_service(port: u16, global_config: Arc<ExtapiGlobalConfig>) {
 
     info!("site certificate successfully read");
 
+    // This token is handed to every ACSys subscription so an open
+    // subscription can detect an impending shutdown and yield one
+    // final, helpful GraphQL error instead of having its WebSocket
+    // connection silently severed when the process exits.
+
+    let shutdown = CancellationToken::new();
+
     // Build up the routes for the site.
 
-    let app = create_site(global_config).await;
+    let app = create_site(global_config, shutdown.clone()).await;
 
     info!("web site handlers built successfully");
+
+    // `axum_server`'s `Handle` lets us trigger a graceful shutdown of
+    // the listener/connections once we've heard the OS's termination
+    // signal and given active subscriptions a chance to report it.
+
+    let server_handle = axum_server::Handle::new();
+
+    tokio::spawn({
+        let server_handle = server_handle.clone();
+
+        async move {
+            wait_for_shutdown_signal().await;
+            info!("shutdown signal received; notifying active subscriptions");
+
+            // Cancelling first lets `with_shutdown()` inject its
+            // final error item into every open ACSys subscription
+            // stream before we start tearing down connections.
+            shutdown.cancel();
+
+            server_handle.graceful_shutdown(Some(SHUTDOWN_GRACE_PERIOD));
+        }
+    });
 
     // Start the server.
 
     axum_server::tls_rustls::bind_rustls(bind_addr, rustls_config)
+        .handle(server_handle)
         .serve(app.into_make_service())
         .await
         .unwrap();
+
+    info!("server has shut down");
 }
 
 #[cfg(test)]
@@ -745,6 +826,12 @@ mod tests {
         Upstream::disabled("test", ["TEST_VAR"])
     }
 
+    // Tests don't exercise shutdown behavior; a fresh, never-cancelled
+    // token is a transparent pass-through for `with_shutdown()`.
+    async fn test_create_site(cfg: Arc<ExtapiGlobalConfig>) -> Router {
+        create_site(cfg, CancellationToken::new()).await
+    }
+
     async fn status_of(site: &Router, method: &str, uri: &str) -> StatusCode {
         site.clone()
             .call(
@@ -781,7 +868,7 @@ mod tests {
 
     #[tokio::test]
     async fn all_routes_mounted_when_all_upstreams_enabled() {
-        let site = create_site(Arc::new(get_test_config())).await;
+        let site = test_create_site(Arc::new(get_test_config())).await;
 
         for path in [
             "/acsys",
@@ -813,7 +900,7 @@ mod tests {
         config.tlg = disabled();
         config.unr = disabled();
         config.wscan = disabled();
-        let site = create_site(Arc::new(config)).await;
+        let site = test_create_site(Arc::new(config)).await;
 
         for path in
             ["/blm", "/devdb", "/mi8-autotune", "/tlg", "/unr", "/wscan"]
@@ -844,7 +931,7 @@ mod tests {
     #[tokio::test]
     async fn mi8_autotune_mounts_graphiql_landing_link_and_subscription_route()
     {
-        let site = create_site(Arc::new(get_test_config())).await;
+        let site = test_create_site(Arc::new(get_test_config())).await;
         assert_eq!(
             status_of(&site, "GET", "/mi8-autotune").await,
             StatusCode::OK
@@ -860,13 +947,13 @@ mod tests {
     async fn alarms_route_needs_at_least_one_alarms_upstream() {
         let mut config = get_test_config();
         config.alarms_db = disabled();
-        let site = create_site(Arc::new(config)).await;
+        let site = test_create_site(Arc::new(config)).await;
         assert_eq!(status_of(&site, "POST", "/alarms").await, StatusCode::OK);
 
         let mut config = get_test_config();
         config.alarms_db = disabled();
         config.alarms_svc = disabled();
-        let site = create_site(Arc::new(config)).await;
+        let site = test_create_site(Arc::new(config)).await;
         assert_eq!(
             status_of(&site, "POST", "/alarms").await,
             StatusCode::NOT_FOUND
@@ -875,7 +962,7 @@ mod tests {
 
     #[tokio::test]
     async fn parameter_page_route_serves_an_empty_directory_on_startup() {
-        let mut site = create_site(Arc::new(get_test_config())).await;
+        let mut site = test_create_site(Arc::new(get_test_config())).await;
 
         assert_eq!(
             status_of(&site, "GET", PARAMETER_PAGE_ENDPOINT).await,
@@ -918,7 +1005,7 @@ mod tests {
         config.tlg = disabled();
         config.unr = disabled();
         config.wscan = disabled();
-        let site = create_site(Arc::new(config)).await;
+        let site = test_create_site(Arc::new(config)).await;
 
         assert_eq!(status_of(&site, "GET", "/").await, StatusCode::OK);
         assert_eq!(status_of(&site, "POST", "/faas").await, StatusCode::OK);
@@ -948,7 +1035,7 @@ mod tests {
         let mut config = get_test_config();
         config.devdb = disabled();
         config.clock = disabled();
-        let site = create_site(Arc::new(config)).await;
+        let site = test_create_site(Arc::new(config)).await;
 
         // /acsys stays up; the DevDB-backed query reports FEATURE_DISABLED.
         let response = site

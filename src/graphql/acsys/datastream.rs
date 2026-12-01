@@ -6,12 +6,14 @@ mod datachannel;
 mod datamerge;
 mod endondate;
 mod groupscalars;
+mod shutdown;
 
 pub use archivestream::as_archive_stream;
 pub use datachannel::DataChannel;
 pub use datamerge::merge;
 pub use endondate::end_stream_at;
 pub use groupscalars::group_scalars;
+pub use shutdown::with_shutdown;
 
 // The item type carried by every stage of the accelerator-data pipeline.
 //

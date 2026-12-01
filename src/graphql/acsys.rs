@@ -11,7 +11,7 @@ use serde::{
     de::{self, Visitor},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio_util::io::StreamReader;
+use tokio_util::{io::StreamReader, sync::CancellationToken};
 use tonic::Status;
 use tracing::{error, info, instrument, warn};
 
@@ -1466,11 +1466,24 @@ live data."]
             None
         };
 
-        Ok(Box::pin(datastream::end_stream_at(
+        let strm = datastream::end_stream_at(
             datastream::merge(s_archived, s_live),
             total,
             end_time,
-        )) as DataStream)
+        );
+
+        // Race the stream against the server's shutdown signal (if
+        // one was injected into this schema) so that a process
+        // shutdown yields one helpful, final GraphQL error instead of
+        // silently severing the client's WebSocket connection.
+
+        Ok(match ctxt.data_opt::<CancellationToken>() {
+            Some(token) => {
+                Box::pin(datastream::with_shutdown(strm, token.clone()))
+                    as DataStream
+            }
+            None => Box::pin(strm) as DataStream,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1565,7 +1578,7 @@ is not included in the returned `data` array."]
             drfs.len() - 1
         });
 
-        if let Some(event) = trigger_event {
+        let strm = if let Some(event) = trigger_event {
             self.handle_triggered(
                 ctxt,
                 drfs,
@@ -1574,7 +1587,7 @@ is not included in the returned `data` array."]
                 end_time,
                 x_axis_index,
             )
-            .await
+            .await?
         } else {
             self.handle_continuous(
                 ctxt,
@@ -1587,7 +1600,20 @@ is not included in the returned `data` array."]
                 },
                 x_axis_index,
             )
-            .await
-        }
+            .await?
+        };
+
+        // Race the stream against the server's shutdown signal (if
+        // one was injected into this schema) so that a process
+        // shutdown yields one helpful, final GraphQL error instead of
+        // silently severing the client's WebSocket connection.
+
+        Ok(match ctxt.data_opt::<CancellationToken>() {
+            Some(token) => {
+                Box::pin(datastream::with_shutdown(strm, token.clone()))
+                    as PlotStream
+            }
+            None => strm,
+        })
     }
 }
