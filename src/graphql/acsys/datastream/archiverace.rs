@@ -1,0 +1,645 @@
+// Races an EPICS-archiver stream against an ACNET-logger stream for
+// the *same* device and time range, forwarding whichever side first
+// produces real data and dropping the other.
+//
+// Both inputs follow the shared `DataReplyResult` item contract (see
+// `datastream.rs`): a transport-level `Err` is terminal and must be
+// forwarded immediately. Beyond that, this combinator additionally
+// understands two different *non-error* terminal shapes a side can
+// produce once it's certain it has nothing more to offer:
+//
+//   - **Empty**: the stream closes (`Ready(None)`) having never
+//     produced a data item, or its final item carries an empty
+//     `data` vec (the sentinel `archived_data`/`ArchiveStream` use
+//     for "device exists, no data in this time range"). This is a
+//     perfectly valid, successful outcome -- *not* an error.
+//
+//   - **NotFound**: the final (and only) item of the stream is a
+//     single `StatusReply` whose `status` equals `not_found_status`.
+//     For the ACNET logger this is the well-known "unknown device"
+//     code (-3315); for the EPICS archiver, `epics_archived_data`
+//     synthesizes the very same sentinel when the HTTP response
+//     comes back with a non-2xx status. Reusing one shared sentinel
+//     shape keeps this combinator agnostic to which concrete
+//     archiver it's racing.
+//
+// Any other non-empty item is real data: a "win" for that side. The
+// losing side's stream is dropped immediately (ending its connection
+// without waiting for it to resolve on its own), and every
+// subsequent item is forwarded from the winner, unmodified, exactly
+// as if the loser never existed.
+//
+// If *both* sides resolve to `NotFound` without either ever winning,
+// the device genuinely doesn't exist in either archiver and a single
+// "device not found" error is yielded. If at least one side resolves
+// to `Empty`, the device is valid but simply has no data in the
+// requested range -- the race ends as a normal, empty, successful
+// stream (`Ready(None)`, no error).
+//
+// A transport-level `Err` from either side is fatal and short-
+// circuits the whole race immediately, without waiting for the other
+// side: the client is told which archiver(s) failed. If both sides
+// happen to report a transport failure within the same poll, both
+// messages are combined into one error.
+//
+// `ArchiveRace` is modeled directly as a state machine: each variant
+// holds only the fields that are actually meaningful in that state,
+// rather than a flat struct full of `Option`s whose validity depends
+// on each other (e.g. "winner is `Some` only once both streams are
+// `None`"). Advancing from one state to the next overwrites `self`
+// wholesale via `mem::replace`, so invalid combinations of fields are
+// simply unrepresentable.
+
+use super::{DataReplyResult, global};
+use async_graphql::Error;
+use futures::{Stream, future::Either};
+use futures_util::StreamExt;
+use std::{
+    mem,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Outcome {
+    NotFound,
+    Empty,
+}
+
+pub enum ArchiveRace<SE, SA> {
+    // Both sides are still in play.
+    Both {
+        epics: SE,
+        acnet: SA,
+        not_found_status: i16,
+    },
+    // EPICS has already settled (to `Empty` or `NotFound`) without
+    // winning; only ACNET is still being polled.
+    EpicsSettled {
+        outcome: Outcome,
+        acnet: SA,
+        not_found_status: i16,
+    },
+    // Mirror of `EpicsSettled`: ACNET has settled, EPICS is still
+    // being polled.
+    AcnetSettled {
+        epics: SE,
+        outcome: Outcome,
+        not_found_status: i16,
+    },
+    // One side produced real data; it's now the sole, permanent
+    // source of every subsequent item. `Either` already implements
+    // `Stream` for two streams sharing an `Item` type, so there's no
+    // need for a bespoke "which side won" enum here.
+    Won(Either<SE, SA>),
+    // The race has concluded without a winner (either a "device not
+    // found" error or a successful empty result already yielded) or
+    // a transport error was reported. No further items will ever be
+    // produced.
+    Done,
+}
+
+impl<SE, SA> ArchiveRace<SE, SA>
+where
+    SE: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    SA: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+{
+    pub fn new(epics: SE, acnet: SA, not_found_status: i16) -> Self {
+        ArchiveRace::Both {
+            epics,
+            acnet,
+            not_found_status,
+        }
+    }
+}
+
+#[inline(never)]
+pub fn race_archives<SE, SA>(
+    epics: SE, acnet: SA, not_found_status: i16,
+) -> impl Stream<Item = DataReplyResult> + Send + 'static + Unpin
+where
+    SE: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    SA: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+{
+    ArchiveRace::new(epics, acnet, not_found_status)
+}
+
+// What a single poll of one side of the race produced. Unlike the
+// side itself, this never needs to carry the stream around: whoever
+// calls `classify` already owns the stream directly (as a field
+// pulled out of the enclosing `ArchiveRace` variant) and can wrap it
+// in `Either` to become the race's winner itself.
+enum Classified {
+    Pending,
+    Resolved(Outcome),
+    Win(DataReplyResult),
+    Error(Error),
+}
+
+fn classify<S>(
+    stream: &mut S, not_found_status: i16, ctxt: &mut Context<'_>,
+) -> Classified
+where
+    S: Stream<Item = DataReplyResult> + Unpin,
+{
+    match stream.poll_next_unpin(ctxt) {
+        Poll::Ready(Some(Err(e))) => Classified::Error(e),
+        Poll::Ready(Some(Ok(reply))) => {
+            if reply.data.is_empty() {
+                Classified::Resolved(Outcome::Empty)
+            } else if matches!(
+                reply.data.as_slice(),
+                [global::DataInfo {
+                    result: global::DataType::StatusReply(
+                        global::StatusReply { status }
+                    ),
+                    ..
+                }] if *status == not_found_status
+            ) {
+                Classified::Resolved(Outcome::NotFound)
+            } else {
+                Classified::Win(Ok(reply))
+            }
+        }
+        // A natural close with no sentinel at all (e.g. the EPICS
+        // archiver returned a 2xx response with zero data points) is
+        // just as valid a "no data in range" result as an explicit
+        // empty-array sentinel.
+        Poll::Ready(None) => Classified::Resolved(Outcome::Empty),
+        Poll::Pending => Classified::Pending,
+    }
+}
+
+// Builds the combined "X archiver unavailable" message for whichever
+// side(s) reported a transport-level failure in this poll.
+fn combine_errors(epics: Option<Error>, acnet: Option<Error>) -> Error {
+    let message = match (epics, acnet) {
+        (Some(e), Some(a)) => format!(
+            "EPICS archiver unavailable: {}; ACNET logger unavailable: {}",
+            e.message, a.message
+        ),
+        (Some(e), None) => format!("EPICS archiver unavailable: {}", e.message),
+        (None, Some(a)) => format!("ACNET logger unavailable: {}", a.message),
+        (None, None) => unreachable!("combine_errors called with no errors"),
+    };
+
+    Error::new(message)
+}
+
+// Both sides have now settled without either winning: "not found" on
+// both means the device doesn't exist in either archiver; anything
+// else means at least one side simply has no data in this range.
+fn resolve_race(
+    epics: Outcome, acnet: Outcome,
+) -> Poll<Option<DataReplyResult>> {
+    if epics == Outcome::NotFound && acnet == Outcome::NotFound {
+        Poll::Ready(Some(Err(Error::new("device not found"))))
+    } else {
+        Poll::Ready(None)
+    }
+}
+
+impl<SE, SA> Stream for ArchiveRace<SE, SA>
+where
+    SE: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    SA: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+{
+    type Item = DataReplyResult;
+
+    fn poll_next(
+        self: Pin<&mut Self>, ctxt: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        match mem::replace(this, ArchiveRace::Done) {
+            ArchiveRace::Done => Poll::Ready(None),
+
+            ArchiveRace::Won(mut winner) => {
+                let poll = winner.poll_next_unpin(ctxt);
+                *this = ArchiveRace::Won(winner);
+                poll
+            }
+
+            ArchiveRace::Both {
+                mut epics,
+                mut acnet,
+                not_found_status,
+            } => match (
+                classify(&mut epics, not_found_status, ctxt),
+                classify(&mut acnet, not_found_status, ctxt),
+            ) {
+                // A transport-level failure always takes priority
+                // over a same-poll win or settlement: if either side
+                // genuinely couldn't be reached, that's worth
+                // reporting even if the other happened to resolve in
+                // the same wake-up.
+                (Classified::Error(e), Classified::Error(a)) => {
+                    Poll::Ready(Some(Err(combine_errors(Some(e), Some(a)))))
+                }
+                (Classified::Error(e), _) => {
+                    Poll::Ready(Some(Err(combine_errors(Some(e), None))))
+                }
+                (_, Classified::Error(a)) => {
+                    Poll::Ready(Some(Err(combine_errors(None, Some(a)))))
+                }
+
+                (Classified::Win(item), _) => {
+                    *this = ArchiveRace::Won(Either::Left(epics));
+                    Poll::Ready(Some(item))
+                }
+                (_, Classified::Win(item)) => {
+                    *this = ArchiveRace::Won(Either::Right(acnet));
+                    Poll::Ready(Some(item))
+                }
+
+                (Classified::Resolved(e), Classified::Resolved(a)) => {
+                    resolve_race(e, a)
+                }
+                (Classified::Resolved(outcome), Classified::Pending) => {
+                    *this = ArchiveRace::EpicsSettled {
+                        outcome,
+                        acnet,
+                        not_found_status,
+                    };
+                    Poll::Pending
+                }
+                (Classified::Pending, Classified::Resolved(outcome)) => {
+                    *this = ArchiveRace::AcnetSettled {
+                        epics,
+                        outcome,
+                        not_found_status,
+                    };
+                    Poll::Pending
+                }
+                (Classified::Pending, Classified::Pending) => {
+                    *this = ArchiveRace::Both {
+                        epics,
+                        acnet,
+                        not_found_status,
+                    };
+                    Poll::Pending
+                }
+            },
+
+            ArchiveRace::EpicsSettled {
+                outcome,
+                mut acnet,
+                not_found_status,
+            } => match classify(&mut acnet, not_found_status, ctxt) {
+                Classified::Error(a) => {
+                    Poll::Ready(Some(Err(combine_errors(None, Some(a)))))
+                }
+                Classified::Win(item) => {
+                    *this = ArchiveRace::Won(Either::Right(acnet));
+                    Poll::Ready(Some(item))
+                }
+                Classified::Resolved(a_outcome) => {
+                    resolve_race(outcome, a_outcome)
+                }
+                Classified::Pending => {
+                    *this = ArchiveRace::EpicsSettled {
+                        outcome,
+                        acnet,
+                        not_found_status,
+                    };
+                    Poll::Pending
+                }
+            },
+
+            ArchiveRace::AcnetSettled {
+                mut epics,
+                outcome,
+                not_found_status,
+            } => match classify(&mut epics, not_found_status, ctxt) {
+                Classified::Error(e) => {
+                    Poll::Ready(Some(Err(combine_errors(Some(e), None))))
+                }
+                Classified::Win(item) => {
+                    *this = ArchiveRace::Won(Either::Left(epics));
+                    Poll::Ready(Some(item))
+                }
+                Classified::Resolved(e_outcome) => {
+                    resolve_race(e_outcome, outcome)
+                }
+                Classified::Pending => {
+                    *this = ArchiveRace::AcnetSettled {
+                        epics,
+                        outcome,
+                        not_found_status,
+                    };
+                    Poll::Pending
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::{Error, global, race_archives};
+    use futures::stream::{self, StreamExt};
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll},
+    };
+
+    const NOT_FOUND: i16 = -3315;
+
+    fn data_info(ts: f64) -> global::DataInfo {
+        global::DataInfo {
+            timestamp: ts,
+            result: global::DataType::Scalar(global::Scalar {
+                scalar_value: ts,
+            }),
+        }
+    }
+
+    fn ok(ts: f64) -> super::DataReplyResult {
+        Ok(global::DataReply {
+            ref_id: 0,
+            data: vec![data_info(ts)],
+        })
+    }
+
+    fn empty() -> super::DataReplyResult {
+        Ok(global::DataReply {
+            ref_id: 0,
+            data: vec![],
+        })
+    }
+
+    fn status(code: i16) -> super::DataReplyResult {
+        Ok(global::DataReply {
+            ref_id: 0,
+            data: vec![global::DataInfo {
+                timestamp: 0.0,
+                result: global::DataType::StatusReply(global::StatusReply {
+                    status: code,
+                }),
+            }],
+        })
+    }
+
+    fn not_found() -> super::DataReplyResult {
+        status(NOT_FOUND)
+    }
+
+    // A stream wrapper that records, via a shared flag, the moment
+    // it is dropped -- used to prove the losing side of a race is
+    // actually abandoned rather than merely ignored.
+    struct DropNotify<S> {
+        inner: S,
+        flag: Arc<AtomicBool>,
+    }
+
+    impl<S> DropNotify<S> {
+        fn new(inner: S, flag: Arc<AtomicBool>) -> Self {
+            DropNotify { inner, flag }
+        }
+    }
+
+    impl<S: futures::Stream + Unpin> futures::Stream for DropNotify<S> {
+        type Item = S::Item;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>, ctxt: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.inner).poll_next(ctxt)
+        }
+    }
+
+    impl<S> Drop for DropNotify<S> {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Winning / drop-detection
+
+    #[tokio::test]
+    async fn test_epics_wins_drops_acnet() {
+        let epics = stream::iter(vec![ok(1.0), ok(2.0)]);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let acnet = DropNotify::new(
+            stream::pending::<super::DataReplyResult>(),
+            dropped.clone(),
+        );
+
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "ACNET side should have been dropped once EPICS won"
+        );
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(2.0)]);
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_acnet_wins_drops_epics() {
+        let acnet = stream::iter(vec![ok(1.0), ok(2.0)]);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let epics = DropNotify::new(
+            stream::pending::<super::DataReplyResult>(),
+            dropped.clone(),
+        );
+
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "EPICS side should have been dropped once ACNET won"
+        );
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(2.0)]);
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_additional_items_continue_through_the_winner() {
+        let epics = stream::iter(vec![ok(1.0), ok(2.0), ok(3.0)]);
+        let acnet = stream::iter(Vec::<super::DataReplyResult>::new());
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(2.0)]);
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(3.0)]);
+        assert!(s.next().await.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Not-found / empty semantics
+
+    #[tokio::test]
+    async fn test_both_not_found_yields_device_not_found_error() {
+        let epics = stream::iter(vec![not_found()]);
+        let acnet = stream::iter(vec![not_found()]);
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        let e = s.next().await.unwrap().unwrap_err();
+        assert_eq!(e.message, "device not found");
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_both_empty_yields_successful_empty_stream() {
+        let epics = stream::iter(Vec::<super::DataReplyResult>::new());
+        let acnet = stream::iter(Vec::<super::DataReplyResult>::new());
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_epics_not_found_acnet_empty_is_successful_empty_stream() {
+        let epics = stream::iter(vec![not_found()]);
+        let acnet = stream::iter(vec![empty()]);
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_epics_empty_acnet_not_found_is_successful_empty_stream() {
+        let epics = stream::iter(vec![empty()]);
+        let acnet = stream::iter(vec![not_found()]);
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_other_status_code_is_treated_as_a_win_not_not_found() {
+        // Any status code other than the "unknown device" sentinel
+        // is still real, meaningful data (e.g. a PEND/fail status)
+        // and must be forwarded as a win -- unchanged from the
+        // pre-race behavior of `ArchiveStream`.
+        let acnet = stream::iter(vec![status(42)]);
+        let epics = stream::pending::<super::DataReplyResult>();
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        let item = s.next().await.unwrap().unwrap();
+        assert_eq!(
+            item.data,
+            vec![global::DataInfo {
+                timestamp: 0.0,
+                result: global::DataType::StatusReply(global::StatusReply {
+                    status: 42,
+                }),
+            }]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Transport errors
+
+    #[tokio::test]
+    async fn test_epics_error_short_circuits_while_acnet_pending() {
+        let epics = stream::iter(vec![Err(Error::new("connection refused"))]);
+        let acnet = stream::pending::<super::DataReplyResult>();
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        let e = s.next().await.unwrap().unwrap_err();
+        assert!(
+            e.message.contains("EPICS archiver unavailable"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("connection refused"), "{}", e.message);
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_acnet_error_short_circuits_while_epics_pending() {
+        let acnet = stream::iter(vec![Err(Error::new("connection refused"))]);
+        let epics = stream::pending::<super::DataReplyResult>();
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        let e = s.next().await.unwrap().unwrap_err();
+        assert!(
+            e.message.contains("ACNET logger unavailable"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("connection refused"), "{}", e.message);
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_both_errors_are_combined_into_one_message() {
+        let epics = stream::iter(vec![Err(Error::new("epics down"))]);
+        let acnet = stream::iter(vec![Err(Error::new("acnet down"))]);
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        let e = s.next().await.unwrap().unwrap_err();
+        assert!(
+            e.message.contains("EPICS archiver unavailable: epics down"),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message.contains("ACNET logger unavailable: acnet down"),
+            "{}",
+            e.message
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // End-to-end pipeline tests: `race_archives` composed with the
+    // other combinators exactly as `accelerator_data` wires them
+    // together (as the archive leg of `merge`, then `end_stream_at`,
+    // then `with_shutdown`). These confirm the race's output is
+    // handled correctly by the rest of the pipeline in both the
+    // winning and the "device not found" cases.
+
+    use super::super::{end_stream_at, merge, with_shutdown};
+    use tokio_util::sync::CancellationToken;
+
+    // NOTE: `super` inside this `test` module refers to the
+    // `archiverace` module itself, so `super::super` reaches the
+    // parent `datastream` module where `merge`/`end_stream_at`/
+    // `with_shutdown` are re-exported.
+
+    #[tokio::test]
+    async fn test_e2e_winning_side_data_flows_through_full_pipeline() {
+        let epics = stream::iter(vec![ok(1.0), ok(2.0), empty()]);
+        let acnet = stream::pending::<super::DataReplyResult>();
+        let raced = race_archives(epics, acnet, NOT_FOUND);
+
+        let merged =
+            merge(Some(raced), None::<stream::Pending<super::DataReplyResult>>);
+        let ended = end_stream_at(merged, 1, None);
+        let token = CancellationToken::new();
+        let mut s = with_shutdown(ended, token);
+
+        let mut all_data = Vec::new();
+        while let Some(item) = s.next().await {
+            all_data.extend(item.unwrap().data);
+        }
+
+        assert_eq!(all_data, vec![data_info(1.0), data_info(2.0)]);
+    }
+
+    #[tokio::test]
+    async fn test_e2e_both_not_found_yields_single_terminal_error() {
+        let epics = stream::iter(vec![not_found()]);
+        let acnet = stream::iter(vec![not_found()]);
+        let raced = race_archives(epics, acnet, NOT_FOUND);
+
+        let merged =
+            merge(Some(raced), None::<stream::Pending<super::DataReplyResult>>);
+        let ended = end_stream_at(merged, 1, None);
+        let token = CancellationToken::new();
+        let mut s = with_shutdown(ended, token);
+
+        let err = s.next().await.unwrap().unwrap_err();
+        assert_eq!(err.message, "device not found");
+        assert!(s.next().await.is_none());
+    }
+}

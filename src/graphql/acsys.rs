@@ -597,6 +597,17 @@ fn transform_event(event: ArchiverEvent) -> global::DataReply {
 
 const LIVE_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
+// ACNET's convention for "requested device does not exist" when read
+// through the data logger. DPM reports this the same way it reports
+// any other device status: a `StatusReply` whose `status` carries
+// the facility/status code pair packed into a single `i16` (see
+// `reading_to_reply`). The EPICS archiver has no status code of its
+// own for this -- `epics_archived_data` synthesizes this exact
+// sentinel whenever its HTTP response comes back with a non-2xx
+// status, so `race_archives` can recognize "not found" identically
+// regardless of which archiver produced it.
+const ACNET_DEVICE_NOT_FOUND_STATUS: i16 = -3315;
+
 // Private methods used by subscriptions.
 
 impl ACSysSubscriptions {
@@ -812,6 +823,19 @@ impl ACSysSubscriptions {
         const BASE_URL: &str =
             "http://archiver1.fnal.gov:17668/retrieval/data/getData.json";
 
+        // If the archiver host is unreachable (down, firewalled, no
+        // route from this deployment), a bare TCP connect attempt can
+        // hang for tens of seconds under the OS's own retry logic
+        // before `reqwest` ever sees an error -- `?`-propagating that
+        // bare call has no way to bound that wait. Since this stream
+        // is raced against the ACNET logger (see `archived_data_race`
+        // / `race_archives`), a slow failure here would otherwise
+        // directly translate into a long, user-visible delay even
+        // though ACNET may already have an answer. Bounding the
+        // connect attempt with a short timeout keeps that race fair.
+
+        const EPICS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
         let request_url = format!(
             "{}?pv={}&from={}&to={}",
             BASE_URL,
@@ -824,19 +848,60 @@ impl ACSysSubscriptions {
         // server's shutdown signal so a SIGTERM/SIGINT arriving while
         // it's in flight is reported cleanly instead of leaving the
         // resolver hanging until the grace period forcibly severs
-        // the connection.
+        // the connection. Only a genuine transport failure (refused
+        // connection, timeout, etc.) becomes an `Err` here -- an
+        // HTTP-level non-2xx status is handled below as a "not
+        // found" result instead, since it is EPICS's way of saying
+        // "no such PV" rather than a connectivity problem.
 
         let response = datastream::race_shutdown(
             async {
-                reqwest::get(request_url)
-                    .await
-                    .map_err(Error::from)?
-                    .error_for_status()
-                    .map_err(Error::from)
+                match tokio::time::timeout(
+                    EPICS_CONNECT_TIMEOUT,
+                    reqwest::get(request_url),
+                )
+                .await
+                {
+                    Ok(result) => result.map_err(Error::from),
+                    Err(_) => Err(Error::new(format!(
+                        "EPICS archiver at {BASE_URL} didn't respond within {EPICS_CONNECT_TIMEOUT:?}"
+                    ))),
+                }
             },
             shutdown,
         )
         .await?;
+
+        // A non-2xx status is EPICS's equivalent of ACNET's "unknown
+        // device" status reply -- synthesize the same sentinel shape
+        // (a single `StatusReply`) so `race_archives` can recognize
+        // "not found" identically regardless of which archiver
+        // produced it, without needing to understand HTTP at all.
+
+        if !response.status().is_success() {
+            let status = response.status();
+
+            warn!(
+                "EPICS archiver returned {status} for {}",
+                device_name(device)
+            );
+            return Ok(Either::Left(stream::iter(vec![Ok(
+                global::DataReply {
+                    ref_id: 0,
+                    data: vec![global::DataInfo {
+                        // Use the start time as the timestamp so we don't
+                        // bias the timestamp if live data is fed into the
+                        // stream.
+                        timestamp: start_time,
+                        result: global::DataType::StatusReply(
+                            global::StatusReply {
+                                status: ACNET_DEVICE_NOT_FOUND_STATUS,
+                            },
+                        ),
+                    }],
+                },
+            )])));
+        }
 
         let byte_stream = response
             .bytes_stream()
@@ -915,10 +980,17 @@ impl ACSysSubscriptions {
         )
         .boxed();
 
-        Ok(datastream::group_scalars::<500, _>(strm))
+        Ok(Either::Right(datastream::group_scalars::<500, _>(strm)))
     }
 
-    // Returns a stream containing archived data for a device.
+    // Returns a stream containing archived data for a device from
+    // the ACNET logger. An unknown device isn't reported as an
+    // `Err` -- DPM reports it the same way it reports any other
+    // device status, as a single `StatusReply` item (see
+    // `ArchiveStream`), whose code is `ACNET_DEVICE_NOT_FOUND_STATUS`
+    // for "unknown device". This stream is one half of the race run
+    // by `archived_data_race`/`race_archives` against the EPICS
+    // archiver's equivalent stream.
     //
     // The connection-establishing gRPC call is raced against the
     // server's shutdown signal (see `connect_live`'s doc comment for
@@ -972,6 +1044,59 @@ impl ACSysSubscriptions {
             s.into_inner(),
             xlat_reply,
         )))
+    }
+
+    // Races the EPICS archiver and the ACNET logger for the same
+    // device and time range, returning whichever answers first with
+    // real data (see `datastream::race_archives` for the exact
+    // not-found/empty/error semantics this combines). Both
+    // connection attempts are launched concurrently via
+    // `tokio::join!` so neither archiver's connection-establishing
+    // latency blocks the other's -- this is what lets a slow/down
+    // EPICS archiver no longer delay ACNET's (already fast) answer.
+    //
+    // A failure in just *establishing* one side's stream (e.g. the
+    // schema shutting down mid-connect, or DPM refusing the
+    // connection) is folded into a one-item stream that immediately
+    // yields that `Err`, so `race_archives` can report it with
+    // exactly the same "X archiver unavailable" wording it already
+    // uses for a failure discovered mid-stream -- every "one side
+    // couldn't be reached" scenario looks identical to the client
+    // regardless of which phase it happened in.
+
+    async fn archived_data_race(
+        ctxt: &Context<'_>, device: &str, start_time: f64, end_time: f64,
+    ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
+    {
+        let (epics_result, acnet_result) = tokio::join!(
+            ACSysSubscriptions::epics_archived_data(
+                device,
+                start_time,
+                end_time,
+                ctxt.data_opt::<CancellationToken>(),
+            ),
+            ACSysSubscriptions::archived_data(
+                ctxt, device, start_time, end_time
+            ),
+        );
+
+        // `Either` lets a connection failure be folded in as a
+        // one-item stream without resorting to a heap-allocated
+        // trait object (`.boxed()`) or a one-element `Vec` -- both
+        // branches are known, stack-sized types.
+
+        let epics = epics_result.map(Either::Left).unwrap_or_else(|e| {
+            Either::Right(stream::once(future::ready(Err(e))))
+        });
+        let acnet = acnet_result.map(Either::Left).unwrap_or_else(|e| {
+            Either::Right(stream::once(future::ready(Err(e))))
+        });
+
+        Ok(datastream::race_archives(
+            epics,
+            acnet,
+            ACNET_DEVICE_NOT_FOUND_STATUS,
+        ))
     }
 
     // A helper method to handle plots that request continuous data.
@@ -1541,6 +1666,15 @@ live data."]
         };
 
         // Build up the set of streams that will return archived data.
+        //
+        // Each device races its EPICS-archiver and ACNET-logger
+        // requests concurrently via `archived_data_race` -- whichever
+        // answers first with real data wins; if neither has data,
+        // the race resolves to either a "device not found" error
+        // (both archivers say so) or a normal empty result (at least
+        // one archiver says the device just has no data in this
+        // range). See `datastream::race_archives` for the full
+        // semantics.
 
         let s_archived = if let Some(st) = archived_start {
             let mut streams = tokio_stream::StreamMap::new();
@@ -1550,29 +1684,15 @@ live data."]
             // correct ref ID with the stream.
 
             for (ref_id, drf) in drfs.into_iter().enumerate() {
-                let epics_result = ACSysSubscriptions::epics_archived_data(
+                let raced = ACSysSubscriptions::archived_data_race(
+                    ctxt,
                     &drf,
                     st,
                     archived_end,
-                    ctxt.data_opt::<CancellationToken>(),
                 )
-                .await;
-                let actual = match epics_result {
-                    Ok(epics) => Either::Left(epics),
-                    Err(_) => {
-                        let acnet = ACSysSubscriptions::archived_data(
-                            ctxt,
-                            &drf,
-                            st,
-                            archived_end,
-                        )
-                        .await?;
+                .await?;
 
-                        Either::Right(acnet)
-                    }
-                };
-
-                streams.insert(ref_id as i32, actual);
+                streams.insert(ref_id as i32, raced);
             }
 
             // Modify incoming DataReplies by updating their ref IDs.

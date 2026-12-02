@@ -1,6 +1,7 @@
 use super::global;
 use async_graphql::Error;
 
+mod archiverace;
 mod archivestream;
 mod datachannel;
 mod datamerge;
@@ -9,6 +10,7 @@ mod groupscalars;
 mod reconnectlive;
 mod shutdown;
 
+pub use archiverace::race_archives;
 pub use archivestream::as_archive_stream;
 pub use datachannel::DataChannel;
 pub use datamerge::merge;
