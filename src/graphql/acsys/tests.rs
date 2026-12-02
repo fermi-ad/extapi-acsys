@@ -890,3 +890,140 @@ fn test_apply_x_axis_truncates_mismatched_lengths() {
         ]
     );
 }
+
+// -----------------------------------------------------------------------
+// reading_to_reply / xlat_reply
+//
+// Regression tests for a panic found in production: a DPM reading
+// whose `data` payload is a device type that `DataType::try_from`
+// doesn't translate (or is simply missing required fields) must
+// produce a `DataReplyResult::Err`, never panic the subscription
+// task via `.unwrap()`.
+
+use crate::g_rpc::proto::{
+    common::device,
+    google::protobuf::Timestamp,
+    services::daq::{Reading, ReadingReply, Readings, reading_reply},
+};
+
+#[allow(deprecated)]
+fn reading_with(
+    timestamp: Option<Timestamp>, data: Option<device::Value>,
+) -> ReadingReply {
+    ReadingReply {
+        index: 0,
+        value: Some(reading_reply::Value::Readings(Readings {
+            reading: vec![Reading {
+                timestamp,
+                data,
+                status: None,
+            }],
+        })),
+    }
+}
+
+fn ts(seconds: i64) -> Timestamp {
+    Timestamp { seconds, nanos: 0 }
+}
+
+fn analog_alarm() -> device::value::AnalogAlarm {
+    device::value::AnalogAlarm {
+        minimum: 0.0,
+        maximum: 0.0,
+        alarm_enable: false,
+        alarm_status: false,
+        abort: false,
+        abort_inhibit: false,
+        tries_needed: 0,
+        tries_now: 0,
+    }
+}
+
+// A device type that `DataType::try_from` doesn't yet translate
+// (e.g. an analog-alarm payload) must surface as an `Err`, not panic.
+#[test]
+fn test_reading_to_reply_untranslated_device_type_is_err() {
+    let rdg = reading_with(
+        Some(ts(100)),
+        Some(device::Value {
+            value: Some(device::value::Value::AnaAlarm(analog_alarm())),
+        }),
+    );
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(
+        err.message.contains("don't yet translate"),
+        "{}",
+        err.message
+    );
+}
+
+// A reading with no timestamp must be an `Err`, not a panic on
+// `.unwrap()`.
+#[test]
+fn test_reading_to_reply_missing_timestamp_is_err() {
+    let rdg = reading_with(
+        None,
+        Some(device::Value {
+            value: Some(device::value::Value::Scalar(1.0)),
+        }),
+    );
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(err.message.contains("timestamp"), "{}", err.message);
+}
+
+// A reading with no `data` payload at all must be an `Err`.
+#[test]
+fn test_reading_to_reply_missing_data_is_err() {
+    let rdg = reading_with(Some(ts(100)), None);
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(err.message.contains("no data"), "{}", err.message);
+}
+
+// A `ReadingReply` with neither `Readings` nor `Status` set (the
+// `None` arm, previously `unreachable!()`) must be an `Err`.
+#[test]
+fn test_reading_to_reply_missing_value_is_err() {
+    let rdg = ReadingReply {
+        index: 0,
+        value: None,
+    };
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(err.message.contains("missing"), "{}", err.message);
+}
+
+// A well-formed Scalar reading still succeeds (no regression on the
+// happy path).
+#[test]
+fn test_reading_to_reply_scalar_succeeds() {
+    let rdg = reading_with(
+        Some(ts(100)),
+        Some(device::Value {
+            value: Some(device::value::Value::Scalar(42.0)),
+        }),
+    );
+
+    let reply = reading_to_reply(rdg).unwrap();
+    assert_eq!(reply.ref_id, 0);
+    assert_eq!(reply.data.len(), 1);
+    assert_eq!(reply.data[0].timestamp, 100.0);
+}
+
+// `xlat_reply` must propagate a `reading_to_reply` failure as an
+// `Err` rather than panicking when the gRPC call itself succeeded
+// but returned a malformed payload.
+#[test]
+fn test_xlat_reply_propagates_malformed_payload_error() {
+    let rdg = reading_with(
+        Some(ts(1)),
+        Some(device::Value {
+            value: Some(device::value::Value::AnaAlarm(analog_alarm())),
+        }),
+    );
+
+    let result = xlat_reply(Ok(rdg));
+    assert!(result.is_err());
+}

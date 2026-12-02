@@ -9,6 +9,7 @@ use tokio::time::{Duration, timeout};
 use tonic::transport::{Channel, Endpoint, Error};
 use tracing::{error, info, instrument, warn};
 
+#[derive(Clone)]
 pub struct Connection(DaqClient<Channel>);
 
 type TonicStreamResult<T> =

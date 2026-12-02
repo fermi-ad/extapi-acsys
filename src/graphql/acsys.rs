@@ -1,4 +1,4 @@
-use std::{collections::HashSet, pin::Pin, sync::Arc};
+use std::{collections::HashSet, pin::Pin, sync::Arc, time::Duration};
 
 use async_graphql::{Context, Error, Object, Result, Subscription};
 use async_stream::stream;
@@ -11,7 +11,7 @@ use serde::{
     de::{self, Visitor},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio_util::io::StreamReader;
+use tokio_util::{io::StreamReader, sync::CancellationToken};
 use tonic::Status;
 use tracing::{error, info, instrument, warn};
 
@@ -36,6 +36,8 @@ use super::types as global;
 mod datastream;
 pub mod types;
 
+use datastream::DataReplyResult;
+
 #[cfg(test)]
 mod tests;
 
@@ -52,26 +54,45 @@ fn now() -> f64 {
 
 // Converts a gRPC proto::ReadingReply structure into a GraphQL
 // global::DataReply object.
+//
+// This can fail: a reading's `data` payload may carry a device type
+// that `DataType::try_from` doesn't (yet) translate, or a reading may
+// be missing its timestamp entirely. Both are malformed-payload
+// conditions from the upstream service, not bugs we can recover from
+// locally, so we report them as a `DataReplyResult::Err` instead of
+// panicking the whole subscription task (as a `.unwrap()` would).
 
-fn reading_to_reply(rdg: daq::ReadingReply) -> global::DataReply {
+fn reading_to_reply(rdg: daq::ReadingReply) -> DataReplyResult {
     match rdg.value {
-        Some(reading_reply::Value::Readings(rdgs)) => global::DataReply {
-            ref_id: rdg.index as i32,
-            data: rdgs
+        Some(reading_reply::Value::Readings(rdgs)) => {
+            let ref_id = rdg.index as i32;
+            let data = rdgs
                 .reading
                 .into_iter()
-                .map(|v| global::DataInfo {
-                    timestamp: v
+                .map(|v| {
+                    let timestamp = v
                         .timestamp
                         .map(|v| {
                             v.seconds as f64 + v.nanos as f64 / 1_000_000_000.0
                         })
-                        .unwrap(),
-                    result: v.data.map(|v| v.try_into()).unwrap().unwrap(),
+                        .ok_or_else(|| {
+                            Error::new("reading is missing a timestamp")
+                        })?;
+                    let result: global::DataType = v
+                        .data
+                        .ok_or_else(|| Error::new("reading has no data"))?
+                        .try_into()
+                        .map_err(|e: std::io::Error| {
+                            Error::new(e.to_string())
+                        })?;
+
+                    Ok(global::DataInfo { timestamp, result })
                 })
-                .collect(),
-        },
-        Some(reading_reply::Value::Status(status)) => global::DataReply {
+                .collect::<Result<Vec<_>, Error>>()?;
+
+            Ok(global::DataReply { ref_id, data })
+        }
+        Some(reading_reply::Value::Status(status)) => Ok(global::DataReply {
             ref_id: rdg.index as i32,
             data: vec![global::DataInfo {
                 timestamp: now(),
@@ -80,25 +101,27 @@ fn reading_to_reply(rdg: daq::ReadingReply) -> global::DataReply {
                         as i16,
                 }),
             }],
-        },
-        None => unreachable!(),
+        }),
+        None => Err(Error::new("DPM reply is missing its value payload")),
     }
 }
 
-fn xlat_reply(e: Result<daq::ReadingReply, Status>) -> global::DataReply {
+// Converts a gRPC `Result<ReadingReply, Status>` into our pipeline's
+// `Result<DataReply, Error>`. A transport-level `Status` returned by
+// the gRPC stream means the upstream connection has failed (and, in
+// practice, has already closed); we propagate it as a real GraphQL
+// error instead of fabricating an in-band `StatusReply` data point,
+// so that every stage downstream can detect the failure and shut
+// down cleanly instead of silently swallowing it. A malformed-but-
+// successfully-received reply is handled the same way via
+// `reading_to_reply`.
+
+fn xlat_reply(e: Result<daq::ReadingReply, Status>) -> DataReplyResult {
     match e {
         Ok(e) => reading_to_reply(e),
         Err(e) => {
             warn!("channel error: {}", &e);
-            global::DataReply {
-                ref_id: -1,
-                data: vec![global::DataInfo {
-                    timestamp: now(),
-                    result: global::DataType::StatusReply(
-                        global::StatusReply { status: -1 },
-                    ),
-                }],
-            }
+            Err(Error::new(format!("device data channel error: {e}")))
         }
     }
 }
@@ -155,7 +178,7 @@ immediately or after a delay."]
             drfs.clone(),
         )
         .await
-        .unwrap()
+        .map_err(|e| Error::new(format!("{}", e).as_str()))?
         .into_inner();
 
         while let Some(reply) = s.next().await {
@@ -163,7 +186,7 @@ immediately or after a delay."]
                 Ok(reply) => {
                     let index = reply.index as usize;
 
-                    results[index] = reading_to_reply(reply);
+                    results[index] = reading_to_reply(reply)?;
 
                     remaining.remove(&index);
                     if remaining.is_empty() {
@@ -276,7 +299,7 @@ want to set."]
         let token = ctxt.data::<AuthInfo>()?.token();
         let now = tokio::time::Instant::now();
         let result = dpm::set_device(
-            ctxt.data::<Connection>().unwrap(),
+            ctxt.data::<Connection>()?,
             token,
             device.clone(),
             value.into(),
@@ -422,8 +445,25 @@ fn add_event(
 // The streams use Either combinators internally to avoid heap allocations,
 // but these are boxed at the public API boundary since async_graphql
 // requires concrete trait object types.
-type DataStream = Pin<Box<dyn Stream<Item = global::DataReply> + Send>>;
-type PlotStream = Pin<Box<dyn Stream<Item = types::PlotReplyData> + Send>>;
+//
+// Every item is a `Result`: a transport-level failure anywhere in the
+// underlying gRPC/HTTP pipeline surfaces as an `Err` item here, which
+// async_graphql turns into a real GraphQL error for the subscribed
+// client. The stream is expected to close (return `None`) on the very
+// next poll after yielding an `Err` -- see the `datastream` submodules
+// for the combinators that guarantee this.
+//
+// The one exception is the live-data leg of `accelerator_data`: a
+// transport interruption there (e.g. the DPM gRPC service being
+// restarted) is first given one chance to transparently reconnect
+// (see `datastream::reconnect_live`, wired up in `live_data`) before
+// it becomes a client-visible `Err`. This avoids forcing the GraphQL
+// client to retry the whole subscription -- and, for a request whose
+// `startTime` was in the past, re-fetching all the archived data --
+// just because the live stream hiccuped.
+type DataStream = Pin<Box<dyn Stream<Item = DataReplyResult> + Send>>;
+type PlotReplyResult = Result<types::PlotReplyData, Error>;
+type PlotStream = Pin<Box<dyn Stream<Item = PlotReplyResult> + Send>>;
 
 struct TimeBounds {
     pub end: Option<f64>,
@@ -550,50 +590,128 @@ fn transform_event(event: ArchiverEvent) -> global::DataReply {
     }
 }
 
+// How long to wait, after the live-data gRPC stream is interrupted
+// (e.g. the DPM service was restarted), before attempting to
+// reconnect. This gives the restarting service a brief moment to
+// come back up before the retry is attempted.
+
+const LIVE_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+
 // Private methods used by subscriptions.
 
 impl ACSysSubscriptions {
+    // Makes a single gRPC request to DPM for live data on the given
+    // (already source-stripped) DRF strings and wraps the resulting
+    // stream with the same translation/timestamp-filtering logic used
+    // by every connection attempt. This is shared, verbatim, by both
+    // the initial connection and every reconnect attempt made by
+    // `reconnect_live` -- keeping the "how do we talk to DPM" logic in
+    // exactly one place regardless of which attempt is in flight.
+    //
+    // Takes its arguments by value (rather than borrowing from the
+    // GraphQL `Context`) so it can be called again, independently,
+    // from inside a `'static` reconnect closure after the original
+    // request has returned.
+    //
+    // The connection attempt itself (`dpm::acquire_devices`) is raced
+    // against `shutdown` so that a SIGTERM/SIGINT arriving while this
+    // call is in flight is reported to the client as a clean GraphQL
+    // error instead of the resolver hanging until the connection
+    // either completes or is forcibly severed by the server's
+    // graceful-shutdown grace period.
+
+    async fn connect_live(
+        conn: Connection, token: Option<String>, drfs: Vec<String>,
+        start_time: f64, shutdown: Option<CancellationToken>,
+    ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
+    {
+        let acquire = dpm::acquire_devices(&conn, token.as_ref(), drfs);
+
+        match datastream::race_shutdown(
+            async { acquire.await.map_err(|e| Error::new(format!("{}", e))) },
+            shutdown.as_ref(),
+        )
+        .await
+        {
+            Ok(s) => Ok(tokio_stream::StreamExt::filter_map(
+                s.into_inner(),
+                move |v| match xlat_reply(v) {
+                    // A transport-level error must be forwarded
+                    // immediately so the client sees it -- never
+                    // filtered out.
+                    Err(e) => Some(Err(e)),
+                    Ok(mut reply) => {
+                        let idx = reply.data[..].partition_point(|info| {
+                            info.timestamp < start_time
+                        });
+
+                        reply.data.drain(..idx);
+                        if reply.data.is_empty() {
+                            None
+                        } else {
+                            Some(Ok(reply))
+                        }
+                    }
+                },
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
     // Returns a stream of live data for a list of devices. If an
     // end-time is specified, the stream will end once it is reached.
+    //
+    // The returned stream transparently survives a single
+    // interruption of the underlying gRPC connection (see
+    // `datastream::reconnect_live`): on disconnect it waits
+    // `LIVE_RECONNECT_DELAY` and re-issues the DPM request via
+    // `connect_live`. If that reconnect succeeds, the client never
+    // sees an error and the retry allowance is restored for the next
+    // disconnect; if it fails, the client sees exactly one terminal
+    // GraphQL error.
 
     async fn live_data(
         ctxt: &Context<'_>, drfs: &[String], start_time: f64,
-    ) -> Result<impl Stream<Item = global::DataReply> + Send + 'static + Unpin>
+    ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
         // Strip any source designation and append the once-immediate.
 
         let processed_drfs: Vec<_> =
             drfs.iter().map(|v| strip_source(v).into()).collect();
 
-        // Make the gRPC data request to DPM.
+        // Clone the pieces of request-scoped state that the reconnect
+        // closure will need so it doesn't have to borrow from `ctxt`
+        // (which won't outlive this call). `CancellationToken` is
+        // cheap to clone (it's backed by an `Arc`).
 
-        match dpm::acquire_devices(
-            ctxt.data::<Connection>().unwrap(),
-            ctxt.data::<AuthInfo>()
-                .ok()
-                .and_then(AuthInfo::token)
-                .as_ref(),
-            processed_drfs,
+        let conn = ctxt.data::<Connection>()?.clone();
+        let token = ctxt.data::<AuthInfo>().ok().and_then(AuthInfo::token);
+        let shutdown = ctxt.data_opt::<CancellationToken>().cloned();
+
+        let initial = Self::connect_live(
+            conn.clone(),
+            token.clone(),
+            processed_drfs.clone(),
+            start_time,
+            shutdown.clone(),
         )
-        .await
-        {
-            Ok(s) => Ok(tokio_stream::StreamExt::filter_map(
-                s.into_inner(),
-                move |v| {
-                    let mut reply = xlat_reply(v);
-                    let idx = reply.data[..]
-                        .partition_point(|info| info.timestamp < start_time);
+        .await?;
 
-                    reply.data.drain(..idx);
-                    if reply.data.is_empty() {
-                        None
-                    } else {
-                        Some(reply)
-                    }
-                },
-            )),
-            Err(e) => Err(Error::new(format!("{}", e))),
-        }
+        Ok(datastream::reconnect_live(
+            initial,
+            LIVE_RECONNECT_DELAY,
+            move || {
+                let conn = conn.clone();
+                let token = token.clone();
+                let drfs = processed_drfs.clone();
+                let shutdown = shutdown.clone();
+
+                async move {
+                    Self::connect_live(conn, token, drfs, start_time, shutdown)
+                        .await
+                }
+            },
+        ))
     }
 
     // Reads a chunked HTTP response until it finds the "data" key.
@@ -682,10 +800,14 @@ impl ACSysSubscriptions {
         }
     }
 
-    #[instrument(name = "EPICS_ARCH", skip(device, start_time, end_time))]
+    #[instrument(
+        name = "EPICS_ARCH",
+        skip(device, start_time, end_time, shutdown)
+    )]
     async fn epics_archived_data(
         device: &str, start_time: f64, end_time: f64,
-    ) -> Result<impl Stream<Item = global::DataReply> + Send + 'static + Unpin>
+        shutdown: Option<&CancellationToken>,
+    ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
         const BASE_URL: &str =
             "http://archiver1.fnal.gov:17668/retrieval/data/getData.json";
@@ -697,7 +819,24 @@ impl ACSysSubscriptions {
             to_iso(start_time.min(end_time)),
             to_iso(end_time.max(start_time))
         );
-        let response = reqwest::get(request_url).await?.error_for_status()?;
+
+        // Race the connection-establishing HTTP request against the
+        // server's shutdown signal so a SIGTERM/SIGINT arriving while
+        // it's in flight is reported cleanly instead of leaving the
+        // resolver hanging until the grace period forcibly severs
+        // the connection.
+
+        let response = datastream::race_shutdown(
+            async {
+                reqwest::get(request_url)
+                    .await
+                    .map_err(Error::from)?
+                    .error_for_status()
+                    .map_err(Error::from)
+            },
+            shutdown,
+        )
+        .await?;
 
         let byte_stream = response
             .bytes_stream()
@@ -705,12 +844,45 @@ impl ACSysSubscriptions {
 
         let reader = BufReader::new(StreamReader::new(byte_stream));
 
-        let strm =
-            stream::unfold((reader, false), |(mut r, ready)| async move {
+        // Builds the terminal `(Err, next_state)` pair returned by the
+        // `unfold` closure below: logs `msg` and marks the unfold
+        // state as both past the seek phase and permanently errored,
+        // so the very next poll short-circuits to `None` without
+        // touching the (already broken) reader. This is shared by all
+        // three failure sites (seek I/O, object-extraction I/O, and
+        // JSON deserialization) to avoid repeating the log-and-wrap
+        // boilerplate three times.
+        fn fail<R>(
+            r: R, msg: String,
+        ) -> Option<(DataReplyResult, (R, bool, bool))> {
+            warn!("{msg}");
+            Some((Err(Error::new(msg)), (r, true, true)))
+        }
+
+        // Unfold state: the reader, whether the initial seek has
+        // completed, and whether a terminal error has already been
+        // emitted. Once `errored` is set, the very next poll returns
+        // `None` immediately without touching the (already broken)
+        // reader -- this gives every caller exactly one extra poll to
+        // observe the stream's closure after the `Err` item, matching
+        // the contract used by the other stages of this pipeline
+        // (`ArchiveStream`, `GroupScalars`, `EndOnDate`).
+        let strm = stream::unfold(
+            (reader, false, false),
+            |(mut r, ready, errored)| async move {
+                if errored {
+                    return None;
+                }
+
                 // SEEK PHASE: Only runs once
 
-                if !ready && Self::seek_to_data_array(&mut r).await.is_err() {
-                    return None;
+                if !ready
+                    && let Err(e) = Self::seek_to_data_array(&mut r).await
+                {
+                    return fail(
+                        r,
+                        format!("failed to read archiver response: {e}"),
+                    );
                 }
 
                 // PARSE PHASE: Extract one object from the array
@@ -718,32 +890,48 @@ impl ACSysSubscriptions {
                 match Self::extract_next_object(&mut r).await {
                     Ok(Some(bytes)) => {
                         match serde_json::from_slice::<ArchiverEvent>(&bytes) {
-                            Ok(item) => {
-                                Some((transform_event(item), (r, true)))
-                            }
-                            Err(e) => {
-                                error!(
-				    "failed to deserialize archiver data: {e}, offending bytes: {}",
-				    String::from_utf8_lossy(&bytes)
-				);
-                                None
-                            }
+                            Ok(item) => Some((
+                                Ok(transform_event(item)),
+                                (r, true, false),
+                            )),
+                            Err(e) => fail(
+                                r,
+                                format!(
+                                    "failed to deserialize archiver data: {e}, offending bytes: {}",
+                                    String::from_utf8_lossy(&bytes)
+                                ),
+                            ),
                         }
                     }
-                    _ => None,
+                    // End of the data array: a normal, successful
+                    // close -- not an error.
+                    Ok(None) => None,
+                    Err(e) => fail(
+                        r,
+                        format!("failed to read archiver response: {e}"),
+                    ),
                 }
-            })
-            .boxed();
+            },
+        )
+        .boxed();
 
         Ok(datastream::group_scalars::<500, _>(strm))
     }
 
     // Returns a stream containing archived data for a device.
+    //
+    // The connection-establishing gRPC call is raced against the
+    // server's shutdown signal (see `connect_live`'s doc comment for
+    // why this matters): without it, a SIGTERM arriving while this
+    // `acquire_devices` call is in flight leaves the resolver stuck
+    // until it either completes or is forcibly severed, producing
+    // the raw, unhelpful WebSocket close the client sees instead of
+    // a real GraphQL error.
 
     #[instrument(name = "ACNET_ARCH", skip(ctxt, device, start_time, end_time))]
     async fn archived_data(
         ctxt: &Context<'_>, device: &str, start_time: f64, end_time: f64,
-    ) -> Result<impl Stream<Item = global::DataReply> + Send + 'static + Unpin>
+    ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
         // If the device has a subscript, then the client wants
         // archived data for an array device. Due to quirks in the
@@ -766,21 +954,24 @@ impl ACSysSubscriptions {
 
         // Make the gRPC data request to DPM.
 
-        match dpm::acquire_devices(
-            ctxt.data::<Connection>().unwrap(),
-            ctxt.data::<AuthInfo>()
-                .ok()
-                .and_then(AuthInfo::token)
-                .as_ref(),
-            vec![drf],
+        let conn = ctxt.data::<Connection>()?;
+        let token = ctxt.data::<AuthInfo>().ok().and_then(AuthInfo::token);
+        let shutdown = ctxt.data_opt::<CancellationToken>();
+
+        let s = datastream::race_shutdown(
+            async {
+                dpm::acquire_devices(conn, token.as_ref(), vec![drf])
+                    .await
+                    .map_err(|e| Error::new(format!("{}", e).as_str()))
+            },
+            shutdown,
         )
-        .await
-        {
-            Ok(s) => Ok(datastream::as_archive_stream(
-                tokio_stream::StreamExt::map(s.into_inner(), xlat_reply),
-            )),
-            Err(e) => Err(Error::new(format!("{}", e).as_str())),
-        }
+        .await?;
+
+        Ok(datastream::as_archive_stream(tokio_stream::StreamExt::map(
+            s.into_inner(),
+            xlat_reply,
+        )))
     }
 
     // A helper method to handle plots that request continuous data.
@@ -816,21 +1007,30 @@ impl ACSysSubscriptions {
                 Some(false),
             )
             .await?;
-        // When an x-axis device is in play, a chunk may fail
-        // validation (bad status or a non-Scalar reading). `Step`
-        // lets the combinator chain below distinguish "not ready
-        // yet" from "ready to send" from "fatal error -- close the
-        // stream", since `filter_map` alone can only skip or forward
-        // an item and can't terminate the stream early.
+        // `Step` lets the combinator chain below distinguish "not
+        // ready yet" from "ready to send" from "fatal error -- close
+        // the stream after reporting it", since `filter_map` alone
+        // can only skip or forward an item and can't terminate the
+        // stream early. A fatal error can come from two places: the
+        // underlying `DataStream` itself yielding an `Err` (a
+        // transport-level failure), or the x-axis validation failing
+        // on a chunk we're otherwise ready to send. Either way we
+        // must emit exactly one `Err` to the client and then close
+        // the stream -- never silently stop.
 
         enum Step {
             Skip,
             Item(types::PlotReplyData),
-            Stop,
+            Error(Error),
         }
 
         let s = strm
-            .map(move |mut e: global::DataReply| {
+            .map(move |item: DataReplyResult| {
+                let mut e = match item {
+                    Err(err) => return Step::Error(err),
+                    Ok(e) => e,
+                };
+
                 // If the data consists of a single value that's a
                 // status, it gets moved to the packet level status
                 // field.
@@ -881,8 +1081,12 @@ impl ACSysSubscriptions {
                         match Self::apply_x_axis(&mut temp, idx) {
                             Ok(()) => Step::Item(temp),
                             Err(msg) => {
-                                error!("x-axis channel error: {msg}");
-                                Step::Stop
+                                let err = Error::new(format!(
+                                    "x-axis channel error: {msg}"
+                                ));
+
+                                error!("{}", err.message);
+                                Step::Error(err)
                             }
                         }
                     } else {
@@ -892,11 +1096,24 @@ impl ACSysSubscriptions {
                     Step::Skip
                 }
             })
-            .take_while(|step| future::ready(!matches!(step, Step::Stop)))
+            // `scan` lets us emit the terminal `Error` item itself
+            // (unlike `take_while`, which would drop it) and then
+            // suppress every subsequent poll so the stream closes
+            // cleanly afterward.
+            .scan(false, |done, step| {
+                if *done {
+                    return future::ready(None);
+                }
+                if matches!(step, Step::Error(_)) {
+                    *done = true;
+                }
+                future::ready(Some(step))
+            })
             .filter_map(|step| {
                 future::ready(match step {
-                    Step::Item(d) => Some(d),
-                    _ => None,
+                    Step::Item(d) => Some(Ok(d)),
+                    Step::Error(e) => Some(Err(e)),
+                    Step::Skip => None,
                 })
             });
 
@@ -1024,6 +1241,7 @@ impl ACSysSubscriptions {
             .data_opt::<AuthInfo>()
             .and_then(AuthInfo::token)
             .unwrap_or_default();
+
         // This is an empty reply. It is the starting point that is used
         // to accumulate when the event fires.
 
@@ -1056,10 +1274,23 @@ impl ACSysSubscriptions {
         } else {
             &[0x0f]
         };
-        let mut tclk = clock::subscribe(
-            global_config.clock.require()?,
-            ForwardedToken::new(token),
-            clock_list,
+
+        // Race the clock-subscription connection attempt against the
+        // server's shutdown signal (see `connect_live`'s doc comment
+        // for why this matters for every network-connecting await in
+        // this module).
+
+        let mut tclk = datastream::race_shutdown(
+            async {
+                clock::subscribe(
+                    global_config.clock.require()?,
+                    ForwardedToken::new(token),
+                    clock_list,
+                )
+                .await
+                .map_err(Error::from)
+            },
+            ctxt.data_opt::<CancellationToken>(),
         )
         .await?
         .into_inner();
@@ -1075,104 +1306,147 @@ impl ACSysSubscriptions {
 
         #[rustfmt::skip]
         let strm = stream! {
-	    let mut event_time: Option<f64> = None;
-	    let mut outgoing = template.clone();
-	    let mut divisor = 0;
+            let mut event_time: Option<f64> = None;
+            let mut outgoing = template.clone();
+            let mut divisor = 0;
 
-	    // Infinitely loop until one of the streams has an error or
-	    // the client cancels the subscription.
+            // Infinitely loop until one of the streams has an error or
+            // the client cancels the subscription. Every exit path that
+            // isn't a plain client-driven cancellation first `yield`s an
+            // `Err` describing the failure, so the GraphQL client sees
+            // *why* the subscription ended instead of it just going
+            // silent.
 
-	    loop {
-		tokio::select! {
-		    opt_rdg = dev_data.next() => {
-			if let Some(mut rdg) = opt_rdg {
-			    outgoing.data[rdg.ref_id as usize].channel_data.append(&mut rdg.data)
-			} else {
-			    error!("data stream closed");
-			    break
-			}
-		    }
+            loop {
+                tokio::select! {
+                    opt_rdg = dev_data.next() => {
+                        match opt_rdg {
+                            Some(Ok(mut rdg)) => {
+                                outgoing
+                                    .data[rdg.ref_id as usize]
+                                    .channel_data
+                                    .append(&mut rdg.data)
+                            }
+                            Some(Err(e)) => {
+                                error!("data stream failed: {}", e.message);
+                                yield Err(e);
+                                break
+                            }
+                            None => {
+                                break
+                            }
+                        }
+                    }
 
-		    // If we receive a tclk event, we need to process our
-		    // accumulated data.
+                    // If we receive a tclk event, we need to process our
+                    // accumulated data.
 
-		    opt_ev = tclk.next() => {
-			if let Some(Ok(ei)) = opt_ev {
-			    let triggered = ei.event == (trigger_event as i32);
-			    let ts = ei.stamp.unwrap();
-			    let ts = ts.seconds as f64 + ts.nanos as f64
-				/ 1_000_000_000.0;
+                    opt_ev = tclk.next() => {
+                        if let Some(Ok(ei)) = opt_ev {
+                            let Some(stamp) = ei.stamp else {
+                                let err = Error::new(
+                                    "clock event is missing its timestamp"
+                                );
+                                error!("{}", err.message);
+                                yield Err(err);
+                                break
+                            };
+                            let triggered = ei.event == (trigger_event as i32);
+                            let ts = stamp.seconds as f64
+                                + stamp.nanos as f64 / 1_000_000_000.0;
 
-			    // If the event time is `None`, we haven't seen
-			    // a trigger yet. In this case, we throw away
-			    // all the data with a timestamp less than this
-			    // clock's.
+                            // If the event time is `None`, we haven't seen
+                            // a trigger yet. In this case, we throw away
+                            // all the data with a timestamp less than this
+                            // clock's.
 
-			    if let Some(ev_ts) = event_time {
-			 if triggered || divisor == 0 {
-			     // Process the outgoing reply. Any data
-			     // with a timestamp later than `ts` is
-			     // saved in `remaining`.
+                            if let Some(ev_ts) = event_time {
+                                if triggered || divisor == 0 {
+                                    // Process the outgoing reply. Any data
+                                    // with a timestamp later than `ts` is
+                                    // saved in `remaining`.
 
-			     let mut remaining = template.clone();
+                                    let mut remaining = template.clone();
 
-			     Self::prep_outgoing(
-			  &mut remaining,
-			  &mut outgoing,
-			  ev_ts,
-			  ts
-			     );
+                                    Self::prep_outgoing(
+                                        &mut remaining,
+                                        &mut outgoing,
+                                        ev_ts,
+                                        ts
+                                    );
 
-			     // If an x-axis device was specified,
-			     // replace the timestamps of the other
-			     // channels with its scalar readings. A
-			     // validation failure here is fatal for
-			     // the subscription.
+                                    // If an x-axis device was specified,
+                                    // replace the timestamps of the other
+                                    // channels with its scalar readings. A
+                                    // validation failure here is fatal for
+                                    // the subscription -- surface it to the
+                                    // client instead of silently closing.
 
-			     if let Some(idx) = x_axis_index
-			  && let Err(msg) = Self::apply_x_axis(&mut outgoing, idx) {
-			      error!("x-axis channel error: {msg}");
-			      break
-			     }
+                                    if let Some(idx) = x_axis_index
+                                        && let Err(msg) = Self::apply_x_axis(&mut outgoing, idx) {
+                                        let err = Error::new(format!(
+                                            "x-axis channel error: {msg}"
+                                        ));
 
-			     // If there's any data ready to go out,
-			     // send it.
+                                        error!("{}", err.message);
+                                        yield Err(err);
+                                        break
+                                    }
 
-			     if outgoing
-			  .data
-			  .iter()
-			  .any(|v| !v.channel_data.is_empty()) {
-			  yield outgoing;
-			     }
+                                    // If there's any data ready to go out,
+                                    // send it.
 
-			     // The remaining data becomes the new,
-			     // outgoing reply.
+                                    if outgoing
+                                        .data
+                                        .iter()
+                                        .any(|v| !v.channel_data.is_empty()) {
+                                        yield Ok(outgoing);
+                                    }
 
-			     outgoing = remaining;
-				}
-			    } else {
-				Self::flush(&mut outgoing, ts)
-			    }
+                                    // The remaining data becomes the new,
+                                    // outgoing reply.
 
-			    // If it's our trigger event, update the time.
+                                    outgoing = remaining;
+                                }
+                            } else {
+                                Self::flush(&mut outgoing, ts)
+                            }
 
-			    if triggered {
-				event_time = Some(ts);
-			    }
+                            // If it's our trigger event, update the time.
 
-			    // If it's the 15 Hz event, update the divisor.
+                            if triggered {
+                                event_time = Some(ts);
+                            }
 
-			    if ei.event == 0x0f {
-				divisor = (divisor + 1) % 5;
-			    }
-			} else {
-			    error!("clock stream failed : {:?}", opt_ev);
-			    break
-			}
-		    }
-		}
-	    }
-	};
+                            // If it's the 15 Hz event, update the divisor.
+
+                            if ei.event == 0x0f {
+                                divisor = (divisor + 1) % 5;
+                            }
+                        } else {
+                            // A `Some(Err(status))` is a transport
+                            // failure; a `None` is the clock stream
+                            // closing unexpectedly. Either way the
+                            // subscription can no longer make
+                            // progress, so report it to the client.
+
+                            let err = match opt_ev {
+                                Some(Err(status)) => Error::new(format!(
+                                    "clock event stream failed: {status}"
+                                )),
+                                _ => Error::new(
+                                    "clock event stream closed unexpectedly"
+                                ),
+                            };
+
+                            error!("{}", err.message);
+                            yield Err(err);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
 
         Ok(Box::pin(strm) as PlotStream)
     }
@@ -1280,6 +1554,7 @@ live data."]
                     &drf,
                     st,
                     archived_end,
+                    ctxt.data_opt::<CancellationToken>(),
                 )
                 .await;
                 let actual = match epics_result {
@@ -1301,20 +1576,41 @@ live data."]
             }
 
             // Modify incoming DataReplies by updating their ref IDs.
+            // An `Err` item carries no `ref_id` to rewrite and must be
+            // passed through untouched so the failure still reaches
+            // the client.
 
-            Some(tokio_stream::StreamExt::map(streams, |mut v| {
-                v.1.ref_id = v.0;
-                v.1
+            Some(tokio_stream::StreamExt::map(streams, |(id, result)| {
+                match result {
+                    Ok(mut reply) => {
+                        reply.ref_id = id;
+                        Ok(reply)
+                    }
+                    Err(e) => Err(e),
+                }
             }))
         } else {
             None
         };
 
-        Ok(Box::pin(datastream::end_stream_at(
+        let strm = datastream::end_stream_at(
             datastream::merge(s_archived, s_live),
             total,
             end_time,
-        )) as DataStream)
+        );
+
+        // Race the stream against the server's shutdown signal (if
+        // one was injected into this schema) so that a process
+        // shutdown yields one helpful, final GraphQL error instead of
+        // silently severing the client's WebSocket connection.
+
+        Ok(match ctxt.data_opt::<CancellationToken>() {
+            Some(token) => {
+                Box::pin(datastream::with_shutdown(strm, token.clone()))
+                    as DataStream
+            }
+            None => Box::pin(strm) as DataStream,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1409,7 +1705,7 @@ is not included in the returned `data` array."]
             drfs.len() - 1
         });
 
-        if let Some(event) = trigger_event {
+        let strm = if let Some(event) = trigger_event {
             self.handle_triggered(
                 ctxt,
                 drfs,
@@ -1418,7 +1714,7 @@ is not included in the returned `data` array."]
                 end_time,
                 x_axis_index,
             )
-            .await
+            .await?
         } else {
             self.handle_continuous(
                 ctxt,
@@ -1431,7 +1727,20 @@ is not included in the returned `data` array."]
                 },
                 x_axis_index,
             )
-            .await
-        }
+            .await?
+        };
+
+        // Race the stream against the server's shutdown signal (if
+        // one was injected into this schema) so that a process
+        // shutdown yields one helpful, final GraphQL error instead of
+        // silently severing the client's WebSocket connection.
+
+        Ok(match ctxt.data_opt::<CancellationToken>() {
+            Some(token) => {
+                Box::pin(datastream::with_shutdown(strm, token.clone()))
+                    as PlotStream
+            }
+            None => strm,
+        })
     }
 }
