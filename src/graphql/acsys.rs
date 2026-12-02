@@ -612,13 +612,27 @@ impl ACSysSubscriptions {
     // GraphQL `Context`) so it can be called again, independently,
     // from inside a `'static` reconnect closure after the original
     // request has returned.
+    //
+    // The connection attempt itself (`dpm::acquire_devices`) is raced
+    // against `shutdown` so that a SIGTERM/SIGINT arriving while this
+    // call is in flight is reported to the client as a clean GraphQL
+    // error instead of the resolver hanging until the connection
+    // either completes or is forcibly severed by the server's
+    // graceful-shutdown grace period.
 
     async fn connect_live(
         conn: Connection, token: Option<String>, drfs: Vec<String>,
-        start_time: f64,
+        start_time: f64, shutdown: Option<CancellationToken>,
     ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
-        match dpm::acquire_devices(&conn, token.as_ref(), drfs).await {
+        let acquire = dpm::acquire_devices(&conn, token.as_ref(), drfs);
+
+        match datastream::race_shutdown(
+            async { acquire.await.map_err(|e| Error::new(format!("{}", e))) },
+            shutdown.as_ref(),
+        )
+        .await
+        {
             Ok(s) => Ok(tokio_stream::StreamExt::filter_map(
                 s.into_inner(),
                 move |v| match xlat_reply(v) {
@@ -640,7 +654,7 @@ impl ACSysSubscriptions {
                     }
                 },
             )),
-            Err(e) => Err(Error::new(format!("{}", e))),
+            Err(e) => Err(e),
         }
     }
 
@@ -667,16 +681,19 @@ impl ACSysSubscriptions {
 
         // Clone the pieces of request-scoped state that the reconnect
         // closure will need so it doesn't have to borrow from `ctxt`
-        // (which won't outlive this call).
+        // (which won't outlive this call). `CancellationToken` is
+        // cheap to clone (it's backed by an `Arc`).
 
         let conn = ctxt.data::<Connection>()?.clone();
         let token = ctxt.data::<AuthInfo>().ok().and_then(AuthInfo::token);
+        let shutdown = ctxt.data_opt::<CancellationToken>().cloned();
 
         let initial = Self::connect_live(
             conn.clone(),
             token.clone(),
             processed_drfs.clone(),
             start_time,
+            shutdown.clone(),
         )
         .await?;
 
@@ -687,9 +704,11 @@ impl ACSysSubscriptions {
                 let conn = conn.clone();
                 let token = token.clone();
                 let drfs = processed_drfs.clone();
+                let shutdown = shutdown.clone();
 
                 async move {
-                    Self::connect_live(conn, token, drfs, start_time).await
+                    Self::connect_live(conn, token, drfs, start_time, shutdown)
+                        .await
                 }
             },
         ))
@@ -781,9 +800,13 @@ impl ACSysSubscriptions {
         }
     }
 
-    #[instrument(name = "EPICS_ARCH", skip(device, start_time, end_time))]
+    #[instrument(
+        name = "EPICS_ARCH",
+        skip(device, start_time, end_time, shutdown)
+    )]
     async fn epics_archived_data(
         device: &str, start_time: f64, end_time: f64,
+        shutdown: Option<&CancellationToken>,
     ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
         const BASE_URL: &str =
@@ -796,7 +819,24 @@ impl ACSysSubscriptions {
             to_iso(start_time.min(end_time)),
             to_iso(end_time.max(start_time))
         );
-        let response = reqwest::get(request_url).await?.error_for_status()?;
+
+        // Race the connection-establishing HTTP request against the
+        // server's shutdown signal so a SIGTERM/SIGINT arriving while
+        // it's in flight is reported cleanly instead of leaving the
+        // resolver hanging until the grace period forcibly severs
+        // the connection.
+
+        let response = datastream::race_shutdown(
+            async {
+                reqwest::get(request_url)
+                    .await
+                    .map_err(Error::from)?
+                    .error_for_status()
+                    .map_err(Error::from)
+            },
+            shutdown,
+        )
+        .await?;
 
         let byte_stream = response
             .bytes_stream()
@@ -879,6 +919,14 @@ impl ACSysSubscriptions {
     }
 
     // Returns a stream containing archived data for a device.
+    //
+    // The connection-establishing gRPC call is raced against the
+    // server's shutdown signal (see `connect_live`'s doc comment for
+    // why this matters): without it, a SIGTERM arriving while this
+    // `acquire_devices` call is in flight leaves the resolver stuck
+    // until it either completes or is forcibly severed, producing
+    // the raw, unhelpful WebSocket close the client sees instead of
+    // a real GraphQL error.
 
     #[instrument(name = "ACNET_ARCH", skip(ctxt, device, start_time, end_time))]
     async fn archived_data(
@@ -906,21 +954,24 @@ impl ACSysSubscriptions {
 
         // Make the gRPC data request to DPM.
 
-        match dpm::acquire_devices(
-            ctxt.data::<Connection>()?,
-            ctxt.data::<AuthInfo>()
-                .ok()
-                .and_then(AuthInfo::token)
-                .as_ref(),
-            vec![drf],
+        let conn = ctxt.data::<Connection>()?;
+        let token = ctxt.data::<AuthInfo>().ok().and_then(AuthInfo::token);
+        let shutdown = ctxt.data_opt::<CancellationToken>();
+
+        let s = datastream::race_shutdown(
+            async {
+                dpm::acquire_devices(conn, token.as_ref(), vec![drf])
+                    .await
+                    .map_err(|e| Error::new(format!("{}", e).as_str()))
+            },
+            shutdown,
         )
-        .await
-        {
-            Ok(s) => Ok(datastream::as_archive_stream(
-                tokio_stream::StreamExt::map(s.into_inner(), xlat_reply),
-            )),
-            Err(e) => Err(Error::new(format!("{}", e).as_str())),
-        }
+        .await?;
+
+        Ok(datastream::as_archive_stream(tokio_stream::StreamExt::map(
+            s.into_inner(),
+            xlat_reply,
+        )))
     }
 
     // A helper method to handle plots that request continuous data.
@@ -1223,10 +1274,23 @@ impl ACSysSubscriptions {
         } else {
             &[0x0f]
         };
-        let mut tclk = clock::subscribe(
-            global_config.clock.require()?,
-            ForwardedToken::new(token),
-            clock_list,
+
+        // Race the clock-subscription connection attempt against the
+        // server's shutdown signal (see `connect_live`'s doc comment
+        // for why this matters for every network-connecting await in
+        // this module).
+
+        let mut tclk = datastream::race_shutdown(
+            async {
+                clock::subscribe(
+                    global_config.clock.require()?,
+                    ForwardedToken::new(token),
+                    clock_list,
+                )
+                .await
+                .map_err(Error::from)
+            },
+            ctxt.data_opt::<CancellationToken>(),
         )
         .await?
         .into_inner();
@@ -1490,6 +1554,7 @@ live data."]
                     &drf,
                     st,
                     archived_end,
+                    ctxt.data_opt::<CancellationToken>(),
                 )
                 .await;
                 let actual = match epics_result {

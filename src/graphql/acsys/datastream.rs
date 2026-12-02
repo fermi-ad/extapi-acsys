@@ -15,7 +15,7 @@ pub use datamerge::merge;
 pub use endondate::end_stream_at;
 pub use groupscalars::group_scalars;
 pub use reconnectlive::reconnect_live;
-pub use shutdown::with_shutdown;
+pub use shutdown::{race_shutdown, with_shutdown};
 
 // The item type carried by every stage of the accelerator-data pipeline.
 //

@@ -30,6 +30,15 @@ use futures_util::StreamExt;
 use std::{future::Future, pin::Pin, task::Poll};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
+// The single, shared text of the graceful-shutdown error. Used both
+// by `ShutdownStream` (for an in-progress stream) and by
+// `race_shutdown` (for a one-shot connection-establishing future),
+// so every ACSys subscription reports a process shutdown identically
+// regardless of which phase it was in when the shutdown signal
+// arrived.
+pub(crate) const SHUTDOWN_MESSAGE: &str =
+    "subscription closed: the server is shutting down";
+
 pub struct ShutdownStream<S> {
     inner: Option<S>,
     // `WaitForCancellationFutureOwned` is built with `pin_project!`
@@ -61,6 +70,47 @@ where
     ShutdownStream::new(s, token)
 }
 
+// Races a one-shot, connection-establishing future (e.g. a gRPC
+// `acquire_devices`/`subscribe` call, or an HTTP GET against the
+// EPICS archiver) against the server's shutdown signal.
+//
+// `ShutdownStream` above only protects a subscription once its
+// stream has actually been constructed. But every ACSys subscription
+// resolver begins with one or more `.await`s that *establish* the
+// network connection(s) feeding that stream -- and those awaits
+// happen before any `Stream` exists for `ShutdownStream` to wrap. If
+// the server receives SIGTERM while one of those connection attempts
+// is in flight (or simply slow), the resolver has no way to notice:
+// it just keeps waiting until `axum_server`'s grace period forcibly
+// severs the WebSocket, which is exactly the raw, unhelpful
+// `{"isTrusted":true}` close event described in the module-level
+// docs above.
+//
+// `race_shutdown` closes that gap: it awaits `fut` and the server's
+// `CancellationToken` concurrently, returning whichever resolves
+// first. If no token was injected into the schema (as in tests, or
+// deployments that don't wire one up), it simply awaits `fut`
+// directly. `biased` gives cancellation priority on ties, matching
+// `ShutdownStream`'s "always prefer reporting shutdown" choice.
+
+pub async fn race_shutdown<Fut, T>(
+    fut: Fut, token: Option<&CancellationToken>,
+) -> Result<T, Error>
+where
+    Fut: Future<Output = Result<T, Error>>,
+{
+    match token {
+        Some(token) => {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => Err(Error::new(SHUTDOWN_MESSAGE)),
+                res = fut => res,
+            }
+        }
+        None => fut.await,
+    }
+}
+
 impl<S, T> Stream for ShutdownStream<S>
 where
     S: Stream<Item = Result<T, Error>> + Send + 'static + Unpin,
@@ -84,9 +134,7 @@ where
         if self.cancelled.as_mut().poll(ctxt).is_ready() {
             self.inner = None;
             self.done = true;
-            return Poll::Ready(Some(Err(Error::new(
-                "subscription closed: the server is shutting down",
-            ))));
+            return Poll::Ready(Some(Err(Error::new(SHUTDOWN_MESSAGE))));
         }
 
         match self.inner.as_mut() {
@@ -210,5 +258,73 @@ mod test {
         assert_eq!(err.message, "inner transport failure");
 
         assert!(s.next().await.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // race_shutdown
+
+    // With no token at all (e.g. a schema that never injected one),
+    // the future's own result is returned untouched.
+    #[tokio::test]
+    async fn test_race_shutdown_no_token_passes_through() {
+        let ok_result: Result<i32, Error> = Ok(42);
+        assert_eq!(race_shutdown(async { ok_result }, None).await.unwrap(), 42);
+
+        let err_result: Result<i32, Error> = Err(Error::new("boom"));
+        let err = race_shutdown(async { err_result }, None).await.unwrap_err();
+        assert_eq!(err.message, "boom");
+    }
+
+    // A token that exists but hasn't been cancelled doesn't interfere
+    // with a future that resolves on its own.
+    #[tokio::test]
+    async fn test_race_shutdown_uncancelled_token_passes_through() {
+        let token = CancellationToken::new();
+        let ok_result: Result<i32, Error> = Ok(7);
+
+        let result = race_shutdown(async { ok_result }, Some(&token)).await;
+        assert_eq!(result.unwrap(), 7);
+    }
+
+    // A token cancelled before the future is even polled wins
+    // immediately -- the future is never given a chance to resolve.
+    #[tokio::test]
+    async fn test_race_shutdown_already_cancelled_wins_immediately() {
+        let token = CancellationToken::new();
+        token.cancel();
+
+        // `std::future::pending()` would hang forever if actually
+        // awaited; using it here proves `race_shutdown` never polls
+        // the future to completion once already cancelled.
+        let err = race_shutdown(
+            std::future::pending::<Result<i32, Error>>(),
+            Some(&token),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+    }
+
+    // A token cancelled while the future is still in flight wins the
+    // race and reports the shutdown, even though the future would
+    // eventually have succeeded.
+    #[tokio::test]
+    async fn test_race_shutdown_cancelled_mid_flight_wins() {
+        let token = CancellationToken::new();
+        let token_for_task = token.clone();
+
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(10)).await;
+            token_for_task.cancel();
+        });
+
+        let slow_connect = async {
+            sleep(Duration::from_secs(60)).await;
+            Ok::<i32, Error>(99)
+        };
+
+        let err = race_shutdown(slow_connect, Some(&token)).await.unwrap_err();
+        assert!(err.message.contains("shutting down"), "{}", err.message);
     }
 }
