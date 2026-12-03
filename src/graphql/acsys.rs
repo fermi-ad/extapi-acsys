@@ -1092,11 +1092,11 @@ impl ACSysSubscriptions {
             Either::Right(stream::once(future::ready(Err(e))))
         });
 
-        Ok(datastream::race_archives(
-            epics,
-            acnet,
+        Ok(datastream::race_archives::<
             ACNET_DEVICE_NOT_FOUND_STATUS,
-        ))
+            _,
+            _,
+        >(epics, acnet))
     }
 
     // A helper method to handle plots that request continuous data.
