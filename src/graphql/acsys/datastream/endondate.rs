@@ -1,3 +1,5 @@
+use super::DataReplyResult;
+#[cfg(test)]
 use super::global;
 use futures::{Stream, future::Either};
 use futures_util::StreamExt;
@@ -5,31 +7,37 @@ use std::{collections::HashSet, pin::Pin, task::Poll};
 
 pub struct EndOnDate<S>
 where
-    S: Stream<Item = global::DataReply> + Send + 'static + Unpin,
+    S: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
 {
     s: S,
     end_date: f64,
     remaining: HashSet<i32>,
+
+    // Set once a transport-level `Err` has been forwarded. Once set,
+    // the inner stream (whose upstream has already closed/failed) is
+    // never polled again.
+    done: bool,
 }
 
 impl<S> EndOnDate<S>
 where
-    S: Stream<Item = global::DataReply> + Send + 'static + Unpin,
+    S: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
 {
     pub fn new(s: S, end_date: f64, total: i32) -> Self {
         EndOnDate {
             s,
             end_date,
             remaining: (0..total).collect(),
+            done: false,
         }
     }
 }
 
 #[inline(never)]
 pub fn end_stream_at(
-    s: impl Stream<Item = global::DataReply> + Send + 'static + Unpin,
+    s: impl Stream<Item = DataReplyResult> + Send + 'static + Unpin,
     total: i32, end_date: Option<f64>,
-) -> impl Stream<Item = global::DataReply> + Send + 'static + Unpin {
+) -> impl Stream<Item = DataReplyResult> + Send + 'static + Unpin {
     if let Some(ts) = end_date {
         Either::Left(EndOnDate::new(s, ts, total))
     } else {
@@ -39,16 +47,24 @@ pub fn end_stream_at(
 
 impl<S> Stream for EndOnDate<S>
 where
-    S: Stream<Item = global::DataReply> + Send + 'static + Unpin,
+    S: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
 {
-    type Item = global::DataReply;
+    type Item = DataReplyResult;
 
     fn poll_next(
         mut self: Pin<&mut Self>, ctxt: &mut std::task::Context<'_>,
     ) -> Poll<Option<<Self as Stream>::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+
         loop {
             match self.s.poll_next_unpin(ctxt) {
-                Poll::Ready(Some(mut v)) => {
+                Poll::Ready(Some(Err(e))) => {
+                    self.done = true;
+                    break Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(Some(Ok(mut v))) => {
                     // Find the starting point in the data in which the
                     // timestamp is less than or equal to the last one seen.
 
@@ -70,6 +86,7 @@ where
                         // close the stream.
 
                         if self.remaining.is_empty() {
+                            self.done = true;
                             break Poll::Ready(None);
                         }
 
@@ -80,11 +97,14 @@ where
 
                         continue;
                     } else {
-                        break Poll::Ready(Some(v));
+                        break Poll::Ready(Some(Ok(v)));
                     }
                 }
-                v @ Poll::Ready(None) => break v,
-                v @ Poll::Pending => break v,
+                Poll::Ready(None) => {
+                    self.done = true;
+                    break Poll::Ready(None);
+                }
+                Poll::Pending => break Poll::Pending,
             }
         }
     }
@@ -103,6 +123,10 @@ mod test {
         }
     }
 
+    fn ok(ref_id: i32, data: Vec<global::DataInfo>) -> super::DataReplyResult {
+        Ok(global::DataReply { ref_id, data })
+    }
+
     // -----------------------------------------------------------------------
     // Original tests (kept intact)
 
@@ -110,34 +134,19 @@ mod test {
     async fn test_end_time() {
         use futures::stream::{self, StreamExt};
 
-        let input = &[
+        let input = vec![
             // device channel 0 receives two data points. These should
             // go through.
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(100.0), data_info(110.0)],
-            },
+            ok(0, vec![data_info(100.0), data_info(110.0)]),
             // Another data point for device 0. This timestamp exceeds the
             // end time so it shouldn't get sent.
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(120.0)],
-            },
+            ok(0, vec![data_info(120.0)]),
             // A different device has a data point. It should go through.
-            global::DataReply {
-                ref_id: 1,
-                data: vec![data_info(100.0)],
-            },
+            ok(1, vec![data_info(100.0)]),
             // Shouldn't return the second element. And the stream should
             // close after sending this data.
-            global::DataReply {
-                ref_id: 1,
-                data: vec![data_info(110.0), data_info(120.0)],
-            },
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(130.0)],
-            },
+            ok(1, vec![data_info(110.0), data_info(120.0)]),
+            ok(0, vec![data_info(130.0)]),
         ];
 
         {
@@ -148,7 +157,7 @@ mod test {
             );
 
             assert_eq!(
-                s.next().await.unwrap(),
+                s.next().await.unwrap().unwrap(),
                 global::DataReply {
                     ref_id: 0,
                     data: vec![data_info(100.0), data_info(110.0)]
@@ -156,7 +165,7 @@ mod test {
             );
 
             assert_eq!(
-                s.next().await.unwrap(),
+                s.next().await.unwrap().unwrap(),
                 global::DataReply {
                     ref_id: 1,
                     data: vec![data_info(100.0)]
@@ -164,7 +173,7 @@ mod test {
             );
 
             assert_eq!(
-                s.next().await.unwrap(),
+                s.next().await.unwrap().unwrap(),
                 global::DataReply {
                     ref_id: 1,
                     data: vec![data_info(110.0)]
@@ -178,7 +187,7 @@ mod test {
                 super::end_stream_at(stream::iter(input.clone()), 2, None);
 
             assert_eq!(
-                s.next().await.unwrap(),
+                s.next().await.unwrap().unwrap(),
                 global::DataReply {
                     ref_id: 0,
                     data: vec![data_info(100.0), data_info(110.0)]
@@ -186,7 +195,7 @@ mod test {
             );
 
             assert_eq!(
-                s.next().await.unwrap(),
+                s.next().await.unwrap().unwrap(),
                 global::DataReply {
                     ref_id: 0,
                     data: vec![data_info(120.0)]
@@ -194,7 +203,7 @@ mod test {
             );
 
             assert_eq!(
-                s.next().await.unwrap(),
+                s.next().await.unwrap().unwrap(),
                 global::DataReply {
                     ref_id: 1,
                     data: vec![data_info(100.0)]
@@ -202,7 +211,7 @@ mod test {
             );
 
             assert_eq!(
-                s.next().await.unwrap(),
+                s.next().await.unwrap().unwrap(),
                 global::DataReply {
                     ref_id: 1,
                     data: vec![data_info(110.0), data_info(120.0)]
@@ -210,7 +219,7 @@ mod test {
             );
 
             assert_eq!(
-                s.next().await.unwrap(),
+                s.next().await.unwrap().unwrap(),
                 global::DataReply {
                     ref_id: 0,
                     data: vec![data_info(130.0)]
@@ -239,22 +248,16 @@ mod test {
     async fn test_no_end_date_passes_all_data_through() {
         use futures::stream::{self, StreamExt};
 
-        let input = [
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(1.0), data_info(2.0)],
-            },
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(3.0)],
-            },
+        let input = vec![
+            ok(0, vec![data_info(1.0), data_info(2.0)]),
+            ok(0, vec![data_info(3.0)]),
         ];
         let mut s = super::end_stream_at(stream::iter(input), 1, None);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(1.0), data_info(2.0)]);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(3.0)]);
 
         assert!(s.next().await.is_none());
@@ -265,7 +268,7 @@ mod test {
     async fn test_no_end_date_empty_source_closes_immediately() {
         use futures::stream::{self, StreamExt};
 
-        let input: Vec<global::DataReply> = vec![];
+        let input: Vec<super::DataReplyResult> = vec![];
         let mut s = super::end_stream_at(stream::iter(input), 1, None);
 
         assert!(s.next().await.is_none());
@@ -279,7 +282,7 @@ mod test {
     async fn test_empty_source_with_end_date_closes_immediately() {
         use futures::stream::{self, StreamExt};
 
-        let input: Vec<global::DataReply> = vec![];
+        let input: Vec<super::DataReplyResult> = vec![];
         let mut s = super::end_stream_at(stream::iter(input), 1, Some(100.0));
 
         assert!(s.next().await.is_none());
@@ -294,22 +297,16 @@ mod test {
     async fn test_single_device_all_within_end_date() {
         use futures::stream::{self, StreamExt};
 
-        let input = [
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(10.0), data_info(20.0)],
-            },
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(30.0)],
-            },
+        let input = vec![
+            ok(0, vec![data_info(10.0), data_info(20.0)]),
+            ok(0, vec![data_info(30.0)]),
         ];
         let mut s = super::end_stream_at(stream::iter(input), 1, Some(100.0));
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(10.0), data_info(20.0)]);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(30.0)]);
 
         assert!(s.next().await.is_none());
@@ -321,17 +318,11 @@ mod test {
     async fn test_single_device_first_packet_entirely_beyond_end_date() {
         use futures::stream::{self, StreamExt};
 
-        let input = [
-            global::DataReply {
-                ref_id: 0,
-                // All timestamps exceed end_date of 5.0.
-                data: vec![data_info(10.0), data_info(20.0)],
-            },
+        let input = vec![
+            // All timestamps exceed end_date of 5.0.
+            ok(0, vec![data_info(10.0), data_info(20.0)]),
             // Must never be delivered.
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(30.0)],
-            },
+            ok(0, vec![data_info(30.0)]),
         ];
         let mut s = super::end_stream_at(stream::iter(input), 1, Some(5.0));
 
@@ -347,13 +338,10 @@ mod test {
     async fn test_timestamp_exactly_at_end_date_is_included() {
         use futures::stream::{self, StreamExt};
 
-        let input = [global::DataReply {
-            ref_id: 0,
-            data: vec![data_info(100.0), data_info(115.0)],
-        }];
+        let input = vec![ok(0, vec![data_info(100.0), data_info(115.0)])];
         let mut s = super::end_stream_at(stream::iter(input), 1, Some(115.0));
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         // Both points must be present (115.0 == end_date).
         assert_eq!(r.data, vec![data_info(100.0), data_info(115.0)]);
 
@@ -368,13 +356,10 @@ mod test {
         let end = 115.0_f64;
         let just_above = end + f64::EPSILON * end; // next representable f64 above 115.0
 
-        let input = [global::DataReply {
-            ref_id: 0,
-            data: vec![data_info(100.0), data_info(just_above)],
-        }];
+        let input = vec![ok(0, vec![data_info(100.0), data_info(just_above)])];
         let mut s = super::end_stream_at(stream::iter(input), 1, Some(end));
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         // Only 100.0 survives; just_above is truncated.
         assert_eq!(r.data, vec![data_info(100.0)]);
 
@@ -390,33 +375,21 @@ mod test {
     async fn test_two_devices_one_exceeds_before_other() {
         use futures::stream::{self, StreamExt};
 
-        let input = [
+        let input = vec![
             // Device 0 exceeds end_date immediately.
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(200.0)],
-            },
+            ok(0, vec![data_info(200.0)]),
             // Device 1 still has valid data.
-            global::DataReply {
-                ref_id: 1,
-                data: vec![data_info(50.0), data_info(100.0)],
-            },
+            ok(1, vec![data_info(50.0), data_info(100.0)]),
             // Device 1 now exceeds end_date → stream closes.
-            global::DataReply {
-                ref_id: 1,
-                data: vec![data_info(200.0)],
-            },
+            ok(1, vec![data_info(200.0)]),
             // Must never be delivered.
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(300.0)],
-            },
+            ok(0, vec![data_info(300.0)]),
         ];
         let mut s = super::end_stream_at(stream::iter(input), 2, Some(150.0));
 
         // Device 0's packet is entirely beyond end_date → silently dropped.
         // Device 1's first packet passes through.
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 1);
         assert_eq!(r.data, vec![data_info(50.0), data_info(100.0)]);
 
@@ -430,18 +403,18 @@ mod test {
     async fn test_partial_packet_truncated_at_end_date() {
         use futures::stream::{self, StreamExt};
 
-        let input = [global::DataReply {
-            ref_id: 0,
-            data: vec![
+        let input = vec![ok(
+            0,
+            vec![
                 data_info(10.0),
                 data_info(20.0),
                 data_info(30.0), // beyond end_date of 25.0
                 data_info(40.0), // beyond end_date of 25.0
             ],
-        }];
+        )];
         let mut s = super::end_stream_at(stream::iter(input), 1, Some(25.0));
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(10.0), data_info(20.0)]);
 
         // Device 0 is now done → stream closes.
@@ -454,24 +427,16 @@ mod test {
     async fn test_source_closes_naturally_before_end_date() {
         use futures::stream::{self, StreamExt};
 
-        let input = [
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(1.0)],
-            },
-            global::DataReply {
-                ref_id: 1,
-                data: vec![data_info(2.0)],
-            },
-        ];
+        let input =
+            vec![ok(0, vec![data_info(1.0)]), ok(1, vec![data_info(2.0)])];
         // end_date is far in the future — source will close first.
         let mut s = super::end_stream_at(stream::iter(input), 2, Some(9999.0));
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 0);
         assert_eq!(r.data, vec![data_info(1.0)]);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 1);
         assert_eq!(r.data, vec![data_info(2.0)]);
 
@@ -485,34 +450,70 @@ mod test {
     async fn test_device_sends_multiple_valid_packets_then_exceeds() {
         use futures::stream::{self, StreamExt};
 
-        let input = [
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(10.0)],
-            },
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(20.0)],
-            },
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(30.0)],
-            },
+        let input = vec![
+            ok(0, vec![data_info(10.0)]),
+            ok(0, vec![data_info(20.0)]),
+            ok(0, vec![data_info(30.0)]),
             // This packet exceeds end_date of 25.0.
-            global::DataReply {
-                ref_id: 0,
-                data: vec![data_info(40.0)],
-            },
+            ok(0, vec![data_info(40.0)]),
         ];
         let mut s = super::end_stream_at(stream::iter(input), 1, Some(25.0));
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(10.0)]);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(20.0)]);
 
         // 30.0 > 25.0 → truncated to empty → device removed → stream closes.
+        assert!(s.next().await.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Error-propagation / resource-leak tests
+
+    // A transport-level `Err` is forwarded immediately, bypassing the
+    // ref_id/end-date bookkeeping entirely, and the stream closes for
+    // good -- the inner stream must never be polled again.
+    #[tokio::test]
+    async fn test_transport_error_is_forwarded_and_closes_stream() {
+        use futures::stream::{self, StreamExt};
+
+        let input = vec![
+            ok(0, vec![data_info(1.0)]),
+            Err(async_graphql::Error::new("upstream transport failed")),
+            // Must never be delivered.
+            ok(0, vec![data_info(2.0)]),
+        ];
+        let mut s = super::end_stream_at(stream::iter(input), 1, Some(100.0));
+
+        let r = s.next().await.unwrap().unwrap();
+        assert_eq!(r.data, vec![data_info(1.0)]);
+
+        let err = s.next().await.unwrap().unwrap_err();
+        assert_eq!(err.message, "upstream transport failed");
+
+        assert!(s.next().await.is_none());
+        assert!(s.next().await.is_none());
+    }
+
+    // The same, but on the `end_date = None` pass-through path.
+    #[tokio::test]
+    async fn test_transport_error_on_pass_through_path() {
+        use futures::stream::{self, StreamExt};
+
+        let input = vec![
+            ok(0, vec![data_info(1.0)]),
+            Err(async_graphql::Error::new("pass-through failure")),
+        ];
+        let mut s = super::end_stream_at(stream::iter(input), 1, None);
+
+        let r = s.next().await.unwrap().unwrap();
+        assert_eq!(r.data, vec![data_info(1.0)]);
+
+        let err = s.next().await.unwrap().unwrap_err();
+        assert_eq!(err.message, "pass-through failure");
+
         assert!(s.next().await.is_none());
     }
 }
