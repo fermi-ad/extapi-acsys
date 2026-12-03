@@ -117,13 +117,11 @@ fn reading_to_reply(rdg: daq::ReadingReply) -> DataReplyResult {
 // `reading_to_reply`.
 
 fn xlat_reply(e: Result<daq::ReadingReply, Status>) -> DataReplyResult {
-    match e {
-        Ok(e) => reading_to_reply(e),
-        Err(e) => {
-            warn!("channel error: {}", &e);
-            Err(Error::new(format!("device data channel error: {e}")))
-        }
-    }
+    e.map_err(|e| {
+        warn!("channel error: {}", &e);
+        Error::new(format!("device data channel error: {e}"))
+    })
+    .and_then(reading_to_reply)
 }
 
 // Create a zero-sized struct to attach the GraphQL handlers.
@@ -182,18 +180,15 @@ immediately or after a delay."]
         .into_inner();
 
         while let Some(reply) = s.next().await {
-            match reply {
-                Ok(reply) => {
-                    let index = reply.index as usize;
+            let reply =
+                reply.map_err(|e| Error::new(format!("{}", e).as_str()))?;
+            let index = reply.index as usize;
 
-                    results[index] = reading_to_reply(reply)?;
+            results[index] = reading_to_reply(reply)?;
 
-                    remaining.remove(&index);
-                    if remaining.is_empty() {
-                        return Ok(results);
-                    }
-                }
-                Err(e) => return Err(Error::new(format!("{}", e).as_str())),
+            remaining.remove(&index);
+            if remaining.is_empty() {
+                return Ok(results);
             }
         }
         Err(Error::new("DPM didn't return all data"))
@@ -308,12 +303,11 @@ want to set."]
 
         info!("done in {} μs", now.elapsed().as_micros());
 
-        match result {
-            Ok(status) => Ok(global::StatusReply {
+        result
+            .map(|status| global::StatusReply {
                 status: status[0] as i16,
-            }),
-            Err(e) => Err(Error::new(format!("{}", e).as_str())),
-        }
+            })
+            .map_err(|e| Error::new(format!("{}", e).as_str()))
     }
 
     #[doc = "Add/Update a plot configuration"]
@@ -382,16 +376,14 @@ authentication token that accompanies the request."]
     async fn users_configuration(
         &self, ctxt: &Context<'_>, _config: Arc<str>,
     ) -> Result<global::StatusReply> {
-        if let Ok(auth) = ctxt.data::<AuthInfo>() {
-            if let Some(account) = auth.unsafe_account() {
+        ctxt.data::<AuthInfo>()
+            .map_err(|_| Error::new("no user credentials provided"))?
+            .unsafe_account()
+            .map(|account| {
                 info!("using account: {:?}", &account);
-                Ok(global::StatusReply { status: 0 })
-            } else {
-                Err(Error::new("unable to verify user credentials"))
-            }
-        } else {
-            Err(Error::new("no user credentials provided"))
-        }
+                global::StatusReply { status: 0 }
+            })
+            .ok_or_else(|| Error::new("unable to verify user credentials"))
     }
 }
 
@@ -638,15 +630,14 @@ impl ACSysSubscriptions {
     {
         let acquire = dpm::acquire_devices(&conn, token.as_ref(), drfs);
 
-        match datastream::race_shutdown(
+        datastream::race_shutdown(
             async { acquire.await.map_err(|e| Error::new(format!("{}", e))) },
             shutdown.as_ref(),
         )
         .await
-        {
-            Ok(s) => Ok(tokio_stream::StreamExt::filter_map(
-                s.into_inner(),
-                move |v| match xlat_reply(v) {
+        .map(|s| {
+            tokio_stream::StreamExt::filter_map(s.into_inner(), move |v| {
+                match xlat_reply(v) {
                     // A transport-level error must be forwarded
                     // immediately so the client sees it -- never
                     // filtered out.
@@ -663,10 +654,9 @@ impl ACSysSubscriptions {
                             Some(Ok(reply))
                         }
                     }
-                },
-            )),
-            Err(e) => Err(e),
-        }
+                }
+            })
+        })
     }
 
     // Returns a stream of live data for a list of devices. If an
