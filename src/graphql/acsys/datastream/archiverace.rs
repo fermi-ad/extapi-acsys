@@ -37,18 +37,26 @@
 // stream (`Ready(None)`, no error).
 //
 // A transport-level `Err` from either side is fatal and short-
-// circuits the whole race immediately, without waiting for the other
-// side: the client is told which archiver(s) failed. If both sides
-// happen to report a transport failure within the same poll, both
-// messages are combined into one error.
+// circuits the whole race, telling the client which archiver(s)
+// failed -- but only once it's clear the other side can't answer on
+// its own. A `Win` from either side always takes absolute priority
+// over an `Err` from the other, even one observed in the very same
+// poll: if one archiver has real data, a connectivity problem with
+// the other is irrelevant and must never surface as an error.
+// Concretely: an error from one side is held onto (never reported
+// immediately) while the other side is still `Pending`, giving it
+// every chance to still win on a later poll. It's only reported once
+// the other side has itself conclusively settled without winning
+// (whether that's an error of its own -- combined into one message
+// -- or a non-winning `Resolved` outcome, which can't be trusted to
+// mean "not found"/"empty" without the errored side's agreement).
 //
 // `ArchiveRace` is modeled directly as a state machine: each variant
 // holds only the fields that are actually meaningful in that state,
 // rather than a flat struct full of `Option`s whose validity depends
-// on each other (e.g. "winner is `Some` only once both streams are
-// `None`"). Advancing from one state to the next overwrites `self`
-// wholesale via `mem::replace`, so invalid combinations of fields are
-// simply unrepresentable.
+// on each other. Advancing from one state to the next overwrites
+// `self` wholesale via `mem::replace`, so invalid combinations of
+// fields are simply unrepresentable.
 
 use super::{DataReplyResult, global};
 use async_graphql::Error;
@@ -87,15 +95,30 @@ pub enum ArchiveRace<SE, SA> {
         outcome: Outcome,
         not_found_status: i16,
     },
+    // EPICS has errored out, but ACNET hasn't yet conclusively
+    // settled -- it's still being polled, and may yet win. The error
+    // is held here rather than reported immediately.
+    EpicsErrored {
+        error: Error,
+        acnet: SA,
+        not_found_status: i16,
+    },
+    // Mirror of `EpicsErrored`: ACNET has errored, EPICS is still
+    // being polled and may yet win.
+    AcnetErrored {
+        epics: SE,
+        error: Error,
+        not_found_status: i16,
+    },
     // One side produced real data; it's now the sole, permanent
     // source of every subsequent item. `Either` already implements
     // `Stream` for two streams sharing an `Item` type, so there's no
     // need for a bespoke "which side won" enum here.
     Won(Either<SE, SA>),
     // The race has concluded without a winner (either a "device not
-    // found" error or a successful empty result already yielded) or
-    // a transport error was reported. No further items will ever be
-    // produced.
+    // found" error, a combined/single transport error, or a
+    // successful empty result was already yielded). No further items
+    // will ever be produced.
     Done,
 }
 
@@ -171,7 +194,7 @@ where
 }
 
 // Builds the combined "X archiver unavailable" message for whichever
-// side(s) reported a transport-level failure in this poll.
+// side(s) reported a transport-level failure.
 fn combine_errors(epics: Option<Error>, acnet: Option<Error>) -> Error {
     let message = match (epics, acnet) {
         (Some(e), Some(a)) => format!(
@@ -228,21 +251,10 @@ where
                 classify(&mut epics, not_found_status, ctxt),
                 classify(&mut acnet, not_found_status, ctxt),
             ) {
-                // A transport-level failure always takes priority
-                // over a same-poll win or settlement: if either side
-                // genuinely couldn't be reached, that's worth
-                // reporting even if the other happened to resolve in
-                // the same wake-up.
-                (Classified::Error(e), Classified::Error(a)) => {
-                    Poll::Ready(Some(Err(combine_errors(Some(e), Some(a)))))
-                }
-                (Classified::Error(e), _) => {
-                    Poll::Ready(Some(Err(combine_errors(Some(e), None))))
-                }
-                (_, Classified::Error(a)) => {
-                    Poll::Ready(Some(Err(combine_errors(None, Some(a)))))
-                }
-
+                // A win always takes absolute priority, even over an
+                // error from the other side observed in this same
+                // poll: real data from one archiver makes a
+                // connectivity problem with the other irrelevant.
                 (Classified::Win(item), _) => {
                     *this = ArchiveRace::Won(Either::Left(epics));
                     Poll::Ready(Some(item))
@@ -250,6 +262,36 @@ where
                 (_, Classified::Win(item)) => {
                     *this = ArchiveRace::Won(Either::Right(acnet));
                     Poll::Ready(Some(item))
+                }
+
+                // Neither side won. An error is held rather than
+                // reported immediately unless the other side has
+                // also conclusively settled (with its own error or a
+                // non-winning outcome) -- it still might win later.
+                (Classified::Error(e), Classified::Error(a)) => {
+                    Poll::Ready(Some(Err(combine_errors(Some(e), Some(a)))))
+                }
+                (Classified::Error(e), Classified::Resolved(_)) => {
+                    Poll::Ready(Some(Err(combine_errors(Some(e), None))))
+                }
+                (Classified::Resolved(_), Classified::Error(a)) => {
+                    Poll::Ready(Some(Err(combine_errors(None, Some(a)))))
+                }
+                (Classified::Error(error), Classified::Pending) => {
+                    *this = ArchiveRace::EpicsErrored {
+                        error,
+                        acnet,
+                        not_found_status,
+                    };
+                    Poll::Pending
+                }
+                (Classified::Pending, Classified::Error(error)) => {
+                    *this = ArchiveRace::AcnetErrored {
+                        epics,
+                        error,
+                        not_found_status,
+                    };
+                    Poll::Pending
                 }
 
                 (Classified::Resolved(e), Classified::Resolved(a)) => {
@@ -286,12 +328,14 @@ where
                 mut acnet,
                 not_found_status,
             } => match classify(&mut acnet, not_found_status, ctxt) {
-                Classified::Error(a) => {
-                    Poll::Ready(Some(Err(combine_errors(None, Some(a)))))
-                }
                 Classified::Win(item) => {
                     *this = ArchiveRace::Won(Either::Right(acnet));
                     Poll::Ready(Some(item))
+                }
+                // EPICS didn't error -- only ACNET did -- so only
+                // ACNET's failure is reported.
+                Classified::Error(a) => {
+                    Poll::Ready(Some(Err(combine_errors(None, Some(a)))))
                 }
                 Classified::Resolved(a_outcome) => {
                     resolve_race(outcome, a_outcome)
@@ -311,12 +355,12 @@ where
                 outcome,
                 not_found_status,
             } => match classify(&mut epics, not_found_status, ctxt) {
-                Classified::Error(e) => {
-                    Poll::Ready(Some(Err(combine_errors(Some(e), None))))
-                }
                 Classified::Win(item) => {
                     *this = ArchiveRace::Won(Either::Left(epics));
                     Poll::Ready(Some(item))
+                }
+                Classified::Error(e) => {
+                    Poll::Ready(Some(Err(combine_errors(Some(e), None))))
                 }
                 Classified::Resolved(e_outcome) => {
                     resolve_race(e_outcome, outcome)
@@ -330,6 +374,62 @@ where
                     Poll::Pending
                 }
             },
+
+            ArchiveRace::EpicsErrored {
+                error,
+                mut acnet,
+                not_found_status,
+            } => match classify(&mut acnet, not_found_status, ctxt) {
+                // ACNET wins even though EPICS already errored -- the
+                // held-onto error is simply discarded.
+                Classified::Win(item) => {
+                    *this = ArchiveRace::Won(Either::Right(acnet));
+                    Poll::Ready(Some(item))
+                }
+                Classified::Error(a) => {
+                    Poll::Ready(Some(Err(combine_errors(Some(error), Some(a)))))
+                }
+                // ACNET settled without winning -- its "no data"/
+                // "not found" conclusion can't be trusted without
+                // EPICS's agreement, so the held-onto EPICS error is
+                // what gets reported.
+                Classified::Resolved(_) => {
+                    Poll::Ready(Some(Err(combine_errors(Some(error), None))))
+                }
+                Classified::Pending => {
+                    *this = ArchiveRace::EpicsErrored {
+                        error,
+                        acnet,
+                        not_found_status,
+                    };
+                    Poll::Pending
+                }
+            },
+
+            ArchiveRace::AcnetErrored {
+                mut epics,
+                error,
+                not_found_status,
+            } => match classify(&mut epics, not_found_status, ctxt) {
+                Classified::Win(item) => {
+                    *this = ArchiveRace::Won(Either::Left(epics));
+                    Poll::Ready(Some(item))
+                }
+                Classified::Error(e) => {
+                    Poll::Ready(Some(Err(combine_errors(Some(e), Some(error)))))
+                }
+                Classified::Resolved(_) => {
+                    Poll::Ready(Some(Err(combine_errors(None, Some(error)))))
+                }
+                Classified::Pending => {
+                    *this = ArchiveRace::AcnetErrored {
+                        epics,
+                        error,
+                        not_found_status,
+                    };
+                    Poll::Pending
+                }
+            },
         }
     }
 }
@@ -337,7 +437,10 @@ where
 #[cfg(test)]
 mod test {
     use super::{Error, global, race_archives};
-    use futures::stream::{self, StreamExt};
+    use futures::{
+        poll,
+        stream::{self, StreamExt},
+    };
     use std::{
         pin::Pin,
         sync::{
@@ -346,6 +449,7 @@ mod test {
         },
         task::{Context, Poll},
     };
+    use tokio_stream::wrappers::ReceiverStream;
 
     const NOT_FOUND: i16 = -3315;
 
@@ -537,38 +641,55 @@ mod test {
     }
 
     // -----------------------------------------------------------------------
-    // Transport errors
+    // Transport errors -- a `Win` must always beat an `Err` from the
+    // other side, and an `Err` must never resolve the race while the
+    // other side could still win on a later poll. These reproduce a
+    // real-world bug report: an EPICS connectivity error was
+    // surfacing to the client even though the ACNET logger (the
+    // winning side) had perfectly valid data for the device.
 
     #[tokio::test]
-    async fn test_epics_error_short_circuits_while_acnet_pending() {
+    async fn test_win_beats_error_from_other_side_in_the_same_poll() {
         let epics = stream::iter(vec![Err(Error::new("connection refused"))]);
-        let acnet = stream::pending::<super::DataReplyResult>();
+        let acnet = stream::iter(vec![ok(1.0)]);
         let mut s = race_archives(epics, acnet, NOT_FOUND);
 
-        let e = s.next().await.unwrap().unwrap_err();
-        assert!(
-            e.message.contains("EPICS archiver unavailable"),
-            "{}",
-            e.message
-        );
-        assert!(e.message.contains("connection refused"), "{}", e.message);
-        assert!(s.next().await.is_none());
+        // ACNET's data must win outright -- the simultaneous EPICS
+        // error must never surface to the client.
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
     }
 
     #[tokio::test]
-    async fn test_acnet_error_short_circuits_while_epics_pending() {
-        let acnet = stream::iter(vec![Err(Error::new("connection refused"))]);
-        let epics = stream::pending::<super::DataReplyResult>();
+    async fn test_error_does_not_resolve_race_while_other_side_still_pending() {
+        let epics = stream::iter(vec![Err(Error::new("connection refused"))]);
+        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(1);
+        let acnet = ReceiverStream::new(rx);
         let mut s = race_archives(epics, acnet, NOT_FOUND);
 
-        let e = s.next().await.unwrap().unwrap_err();
-        assert!(
-            e.message.contains("ACNET logger unavailable"),
-            "{}",
-            e.message
-        );
-        assert!(e.message.contains("connection refused"), "{}", e.message);
-        assert!(s.next().await.is_none());
+        // EPICS's error alone must not resolve the race while ACNET
+        // hasn't even reported anything yet -- it might still win.
+        assert!(poll!(s.next()).is_pending());
+
+        tx.send(ok(1.0)).await.unwrap();
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
+    }
+
+    #[tokio::test]
+    async fn test_acnet_wins_on_a_later_poll_after_epics_already_errored() {
+        let epics = stream::iter(vec![Err(Error::new("connection refused"))]);
+        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(2);
+        let acnet = ReceiverStream::new(rx);
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        // Drive the EPICS error into the held `EpicsErrored` state.
+        assert!(poll!(s.next()).is_pending());
+
+        // ACNET answers afterwards -- its data must still win, and
+        // keep winning for subsequent items too.
+        tx.send(ok(1.0)).await.unwrap();
+        tx.send(ok(2.0)).await.unwrap();
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(2.0)]);
     }
 
     #[tokio::test]
@@ -588,6 +709,74 @@ mod test {
             "{}",
             e.message
         );
+    }
+
+    #[tokio::test]
+    async fn test_epics_error_then_acnet_resolves_without_winning_reports_epics_error()
+     {
+        let epics = stream::iter(vec![Err(Error::new("connection refused"))]);
+        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(1);
+        let acnet = ReceiverStream::new(rx);
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        assert!(poll!(s.next()).is_pending());
+
+        // ACNET resolves to "not found" without winning -- that
+        // can't be trusted without EPICS's agreement, so the
+        // held-onto EPICS error is what gets reported.
+        tx.send(not_found()).await.unwrap();
+        let e = s.next().await.unwrap().unwrap_err();
+        assert!(
+            e.message.contains("EPICS archiver unavailable"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("connection refused"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn test_acnet_error_then_epics_resolves_without_winning_reports_acnet_error()
+     {
+        let acnet = stream::iter(vec![Err(Error::new("connection refused"))]);
+        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(1);
+        let epics = ReceiverStream::new(rx);
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        assert!(poll!(s.next()).is_pending());
+
+        tx.send(empty()).await.unwrap();
+        let e = s.next().await.unwrap().unwrap_err();
+        assert!(
+            e.message.contains("ACNET logger unavailable"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("connection refused"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn test_settled_side_then_other_side_errors_reports_only_that_error()
+    {
+        // EPICS resolves first (no error, no win); ACNET errors
+        // afterwards. Since EPICS never errored, only ACNET's
+        // failure should be reported.
+        let epics = stream::iter(vec![empty()]);
+        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(1);
+        let acnet = ReceiverStream::new(rx);
+        let mut s = race_archives(epics, acnet, NOT_FOUND);
+
+        assert!(poll!(s.next()).is_pending());
+
+        tx.send(Err(Error::new("acnet transport reset")))
+            .await
+            .unwrap();
+        let e = s.next().await.unwrap().unwrap_err();
+        assert!(
+            e.message.contains("ACNET logger unavailable"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("EPICS"), "{}", e.message);
     }
 
     // -----------------------------------------------------------------------
@@ -641,5 +830,29 @@ mod test {
         let err = s.next().await.unwrap().unwrap_err();
         assert_eq!(err.message, "device not found");
         assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_e2e_acnet_wins_despite_epics_error_flows_through_full_pipeline()
+     {
+        // This is the exact scenario from the bug report: a valid
+        // ACNET device with real data in range, while EPICS can't be
+        // reached. The client must see ACNET's data, not an error.
+        let epics = stream::iter(vec![Err(Error::new("EPICS unreachable"))]);
+        let acnet = stream::iter(vec![ok(1.0), empty()]);
+        let raced = race_archives(epics, acnet, NOT_FOUND);
+
+        let merged =
+            merge(Some(raced), None::<stream::Pending<super::DataReplyResult>>);
+        let ended = end_stream_at(merged, 1, None);
+        let token = CancellationToken::new();
+        let mut s = with_shutdown(ended, token);
+
+        let mut all_data = Vec::new();
+        while let Some(item) = s.next().await {
+            all_data.extend(item.unwrap().data);
+        }
+
+        assert_eq!(all_data, vec![data_info(1.0)]);
     }
 }
