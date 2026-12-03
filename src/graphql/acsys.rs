@@ -1271,20 +1271,18 @@ impl ACSysSubscriptions {
             ));
         }
 
-        let mut x_values = Vec::with_capacity(x_chan.channel_data.len());
-
-        for info in x_chan.channel_data {
-            match info.result {
+        let x_values = x_chan
+            .channel_data
+            .into_iter()
+            .map(|info| match info.result {
                 global::DataType::Scalar(global::Scalar { scalar_value }) => {
-                    x_values.push(scalar_value)
+                    Ok(scalar_value)
                 }
-                other => {
-                    return Err(format!(
-                        "x-axis device must return Scalar readings, got: {other:?}"
-                    ));
-                }
-            }
-        }
+                other => Err(format!(
+                    "x-axis device must return Scalar readings, got: {other:?}"
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         for chan in reply.data.iter_mut() {
             if chan.channel_data.len() != x_values.len() {
