@@ -173,7 +173,7 @@ immediately or after a delay."]
                 .ok()
                 .and_then(AuthInfo::token)
                 .as_ref(),
-            drfs.clone(),
+            drfs,
         )
         .await
         .map_err(|e| Error::new(format!("{}", e).as_str()))?
