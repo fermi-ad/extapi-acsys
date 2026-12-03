@@ -794,4 +794,51 @@ mod test {
 
         assert_eq!(all_data, vec![data_info(1.0)]);
     }
+
+    // -----------------------------------------------------------------------
+    // Regression test for a real bug: `archived_data_race` originally
+    // used `tokio::join!` to `.await` both archivers' *connection*
+    // futures before constructing the race at all. Since `join!`
+    // doesn't resolve until *both* futures finish, a slow-to-connect
+    // EPICS archiver delayed the whole subscription even when ACNET's
+    // connection -- and its data -- was ready almost immediately.
+    //
+    // The fix wraps each side's connect future in
+    // `datastream::lazy_connect` so `race_archives` can start polling
+    // both sides' connect-then-stream pipeline on every wake-up,
+    // rather than requiring either connect to finish up front. This
+    // test proves the fix: EPICS's connect future never resolves at
+    // all (simulating an unreachable archiver still mid-timeout), yet
+    // ACNET's immediately-ready data still wins the race well within
+    // a tight, bounded timeout.
+
+    use super::super::lazy_connect;
+
+    #[tokio::test]
+    async fn test_lazy_connect_lets_fast_side_win_without_awaiting_slow_connect()
+     {
+        // Never resolves -- stands in for a slow/unreachable EPICS
+        // archiver whose connect attempt hasn't timed out yet.
+        let epics = lazy_connect(std::future::pending::<
+            Result<stream::Pending<super::DataReplyResult>, Error>,
+        >());
+
+        // Resolves immediately with real data, exactly like a healthy
+        // ACNET logger connection.
+        let acnet = lazy_connect(async { Ok(stream::iter(vec![ok(1.0)])) });
+
+        let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
+
+        // If `race_archives` ever went back to awaiting both connects
+        // up front, this would hang forever and the surrounding
+        // `timeout` would fire instead of the assertion below.
+        let item = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            s.next(),
+        )
+        .await
+        .expect("race should not wait on the stuck EPICS connect");
+
+        assert_eq!(item.unwrap().unwrap().data, vec![data_info(1.0)]);
+    }
 }

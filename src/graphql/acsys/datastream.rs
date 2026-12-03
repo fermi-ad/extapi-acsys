@@ -7,6 +7,7 @@ mod datachannel;
 mod datamerge;
 mod endondate;
 mod groupscalars;
+mod lazystream;
 mod reconnectlive;
 mod shutdown;
 
@@ -16,6 +17,7 @@ pub use datachannel::DataChannel;
 pub use datamerge::merge;
 pub use endondate::end_stream_at;
 pub use groupscalars::group_scalars;
+pub use lazystream::lazy_connect;
 pub use reconnectlive::reconnect_live;
 pub use shutdown::{race_shutdown, with_shutdown};
 

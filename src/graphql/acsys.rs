@@ -816,8 +816,8 @@ impl ACSysSubscriptions {
         skip(device, start_time, end_time, shutdown)
     )]
     async fn epics_archived_data(
-        device: &str, start_time: f64, end_time: f64,
-        shutdown: Option<&CancellationToken>,
+        device: String, start_time: f64, end_time: f64,
+        shutdown: Option<CancellationToken>,
     ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
         const BASE_URL: &str =
@@ -839,7 +839,7 @@ impl ACSysSubscriptions {
         let request_url = format!(
             "{}?pv={}&from={}&to={}",
             BASE_URL,
-            device_name(device),
+            device_name(&device),
             to_iso(start_time.min(end_time)),
             to_iso(end_time.max(start_time))
         );
@@ -868,7 +868,7 @@ impl ACSysSubscriptions {
                     ))),
                 }
             },
-            shutdown,
+            shutdown.as_ref(),
         )
         .await?;
 
@@ -883,7 +883,7 @@ impl ACSysSubscriptions {
 
             warn!(
                 "EPICS archiver returned {status} for {}",
-                device_name(device)
+                device_name(&device)
             );
             return Ok(Either::Left(stream::iter(vec![Ok(
                 global::DataReply {
@@ -1000,9 +1000,10 @@ impl ACSysSubscriptions {
     // the raw, unhelpful WebSocket close the client sees instead of
     // a real GraphQL error.
 
-    #[instrument(name = "ACNET_ARCH", skip(ctxt, device, start_time, end_time))]
+    #[instrument(name = "ACNET_ARCH", skip(conn, device, start_time, end_time))]
     async fn archived_data(
-        ctxt: &Context<'_>, device: &str, start_time: f64, end_time: f64,
+        conn: Connection, token: Option<String>, device: String,
+        start_time: f64, end_time: f64, shutdown: Option<CancellationToken>,
     ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
         // If the device has a subscript, then the client wants
@@ -1010,9 +1011,9 @@ impl ACSysSubscriptions {
         // array data logger, we can't specify the subscript or event.
 
         let device = if device.find('[').is_some() {
-            device_name(device)
+            device_name(&device)
         } else {
-            strip_source(device)
+            strip_source(&device)
         };
 
         // Build the DRF string needed for the archived data.
@@ -1026,17 +1027,13 @@ impl ACSysSubscriptions {
 
         // Make the gRPC data request to DPM.
 
-        let conn = ctxt.data::<Connection>()?;
-        let token = ctxt.data::<AuthInfo>().ok().and_then(AuthInfo::token);
-        let shutdown = ctxt.data_opt::<CancellationToken>();
-
         let s = datastream::race_shutdown(
             async {
-                dpm::acquire_devices(conn, token.as_ref(), vec![drf])
+                dpm::acquire_devices(&conn, token.as_ref(), vec![drf])
                     .await
                     .map_err(|e| Error::new(format!("{}", e).as_str()))
             },
-            shutdown,
+            shutdown.as_ref(),
         )
         .await?;
 
@@ -1049,48 +1046,45 @@ impl ACSysSubscriptions {
     // Races the EPICS archiver and the ACNET logger for the same
     // device and time range, returning whichever answers first with
     // real data (see `datastream::race_archives` for the exact
-    // not-found/empty/error semantics this combines). Both
-    // connection attempts are launched concurrently via
-    // `tokio::join!` so neither archiver's connection-establishing
-    // latency blocks the other's -- this is what lets a slow/down
-    // EPICS archiver no longer delay ACNET's (already fast) answer.
+    // not-found/empty/error semantics this combines).
     //
-    // A failure in just *establishing* one side's stream (e.g. the
-    // schema shutting down mid-connect, or DPM refusing the
-    // connection) is folded into a one-item stream that immediately
-    // yields that `Err`, so `race_archives` can report it with
-    // exactly the same "X archiver unavailable" wording it already
-    // uses for a failure discovered mid-stream -- every "one side
-    // couldn't be reached" scenario looks identical to the client
-    // regardless of which phase it happened in.
+    // Both connection attempts are wrapped in `datastream::
+    // lazy_connect` instead of being `.await`ed up front: a
+    // `tokio::join!` (the previous approach) doesn't resolve until
+    // *both* futures finish, so a slow/down EPICS archiver (which has
+    // its own multi-second connect timeout) would still block the
+    // whole subscription even though the ACNET logger's connection --
+    // and its data -- is ready almost instantly. Deferring each
+    // connect until `race_archives` itself polls it lets the two
+    // connection attempts genuinely race, so the already-fast ACNET
+    // side can win immediately instead of waiting on EPICS.
+    //
+    // This is also why `epics_archived_data`/`archived_data` take
+    // their arguments by value rather than borrowing from `ctxt`: the
+    // deferred connect future must be `'static` to be stored inside
+    // `lazy_connect`, exactly the same requirement `live_data`/
+    // `connect_live` already have for the reconnect closure.
 
     async fn archived_data_race(
         ctxt: &Context<'_>, device: &str, start_time: f64, end_time: f64,
     ) -> Result<impl Stream<Item = DataReplyResult> + Send + 'static + Unpin>
     {
-        let (epics_result, acnet_result) = tokio::join!(
-            ACSysSubscriptions::epics_archived_data(
-                device,
+        let conn = ctxt.data::<Connection>()?.clone();
+        let token = ctxt.data::<AuthInfo>().ok().and_then(AuthInfo::token);
+        let shutdown = ctxt.data_opt::<CancellationToken>().cloned();
+        let device = device.to_string();
+
+        let epics =
+            datastream::lazy_connect(ACSysSubscriptions::epics_archived_data(
+                device.clone(),
                 start_time,
                 end_time,
-                ctxt.data_opt::<CancellationToken>(),
-            ),
-            ACSysSubscriptions::archived_data(
-                ctxt, device, start_time, end_time
-            ),
-        );
-
-        // `Either` lets a connection failure be folded in as a
-        // one-item stream without resorting to a heap-allocated
-        // trait object (`.boxed()`) or a one-element `Vec` -- both
-        // branches are known, stack-sized types.
-
-        let epics = epics_result.map(Either::Left).unwrap_or_else(|e| {
-            Either::Right(stream::once(future::ready(Err(e))))
-        });
-        let acnet = acnet_result.map(Either::Left).unwrap_or_else(|e| {
-            Either::Right(stream::once(future::ready(Err(e))))
-        });
+                shutdown.clone(),
+            ));
+        let acnet =
+            datastream::lazy_connect(ACSysSubscriptions::archived_data(
+                conn, token, device, start_time, end_time, shutdown,
+            ));
 
         Ok(datastream::race_archives::<
             ACNET_DEVICE_NOT_FOUND_STATUS,
