@@ -989,7 +989,6 @@ impl ACSysSubscriptions {
     // the raw, unhelpful WebSocket close the client sees instead of
     // a real GraphQL error.
 
-    #[instrument(name = "ACNET_ARCH", skip(conn, device, start_time, end_time))]
     async fn archived_data(
         conn: Connection, token: Option<String>, device: String,
         start_time: f64, end_time: f64, shutdown: Option<CancellationToken>,
