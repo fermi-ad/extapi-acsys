@@ -387,18 +387,22 @@ authentication token that accompanies the request."]
     }
 }
 
+fn match_portion(drf: &str, delimiter: char) -> &str {
+    drf[0..drf.find(delimiter).unwrap_or(drf.len())].trim_end()
+}
+
 // Returns the portion of the DRF string that precedes any event
 // specification.
 
 fn strip_event(drf: &str) -> &str {
-    drf[0..drf.find('@').unwrap_or(drf.len())].trim_end()
+    match_portion(drf, '@')
 }
 
 // Returns the portion of the DRF string that precedes any source
 // specification.
 
 fn strip_source(drf: &str) -> &str {
-    drf[0..drf.find('<').unwrap_or(drf.len())].trim_end()
+    match_portion(drf, '<')
 }
 
 // Returns the device name but stripping off any trailing DRF
@@ -406,7 +410,7 @@ fn strip_source(drf: &str) -> &str {
 // DRF parser.
 
 fn device_name(drf: &str) -> &str {
-    drf[0..drf.find(['@', '<']).unwrap_or(drf.len())].trim_end()
+    match_portion(strip_event(drf), '<')
 }
 
 // Adds an event specification to a device name to create a DRF
