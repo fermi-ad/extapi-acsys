@@ -693,29 +693,24 @@ impl ACSysSubscriptions {
         let token = ctxt.data::<AuthInfo>().ok().and_then(AuthInfo::token);
         let shutdown = ctxt.data_opt::<CancellationToken>().cloned();
 
-        let initial = Self::connect_live(
-            conn.clone(),
-            token.clone(),
-            processed_drfs.clone(),
-            start_time,
-            shutdown.clone(),
-        )
-        .await?;
+        let conn_fn = move || {
+            let conn = conn.clone();
+            let token = token.clone();
+            let drfs = processed_drfs.clone();
+            let shutdown = shutdown.clone();
+
+            async move {
+                Self::connect_live(conn, token, drfs, start_time, shutdown)
+                    .await
+            }
+        };
+
+        let initial = conn_fn().await?;
 
         Ok(datastream::reconnect_live(
             initial,
             LIVE_RECONNECT_DELAY,
-            move || {
-                let conn = conn.clone();
-                let token = token.clone();
-                let drfs = processed_drfs.clone();
-                let shutdown = shutdown.clone();
-
-                async move {
-                    Self::connect_live(conn, token, drfs, start_time, shutdown)
-                        .await
-                }
-            },
+            conn_fn,
         ))
     }
 
