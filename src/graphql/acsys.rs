@@ -124,6 +124,50 @@ fn xlat_reply(e: Result<daq::ReadingReply, Status>) -> DataReplyResult {
     .and_then(reading_to_reply)
 }
 
+// Drops every `DataInfo` in a live-data reply whose timestamp
+// predates `start_time`, used by `connect_live` to suppress
+// duplicates when the live leg's start is ahead of "now" (see
+// `live_data`'s doc comment for when that happens). If every point
+// is trimmed away, the whole item is dropped (`None`) rather than
+// forwarded as an empty reply.
+//
+// A `StatusReply` point -- DPM's in-band "device not found"/PEND
+// notification carried in the `oneof`'s `Status` variant (see
+// `reading_to_reply`) -- is stamped with a synthetic `now()`
+// timestamp, not a real data timestamp. When the live leg's
+// `start_time` is in the future (an explicit future `start_time`, or
+// `validate_timestamp: true`), that synthetic stamp would otherwise
+// always be "stale" relative to it. Since DPM never sends another
+// reply for that index once a status has been returned, silently
+// trimming it away would leave the stream simply closing -- the
+// client would see the subscription end with no error instead of
+// the status DPM so carefully sent. `StatusReply` items are
+// therefore always kept, regardless of their synthetic timestamp,
+// mirroring the exemption `DataMerge::filter_and_update_latest`
+// already applies one stage downstream.
+fn trim_stale_live_data(
+    reply: DataReplyResult, start_time: f64,
+) -> Option<DataReplyResult> {
+    match reply {
+        // A transport-level error must be forwarded immediately so
+        // the client sees it -- never filtered out.
+        Err(e) => Some(Err(e)),
+        Ok(mut reply) => {
+            let idx = reply.data[..].partition_point(|info| {
+                info.timestamp < start_time
+                    && !matches!(info.result, global::DataType::StatusReply(_))
+            });
+
+            reply.data.drain(..idx);
+            if reply.data.is_empty() {
+                None
+            } else {
+                Some(Ok(reply))
+            }
+        }
+    }
+}
+
 // Create a zero-sized struct to attach the GraphQL handlers.
 
 #[derive(Default)]
@@ -641,24 +685,7 @@ impl ACSysSubscriptions {
         .await
         .map(|s| {
             tokio_stream::StreamExt::filter_map(s.into_inner(), move |v| {
-                match xlat_reply(v) {
-                    // A transport-level error must be forwarded
-                    // immediately so the client sees it -- never
-                    // filtered out.
-                    Err(e) => Some(Err(e)),
-                    Ok(mut reply) => {
-                        let idx = reply.data[..].partition_point(|info| {
-                            info.timestamp < start_time
-                        });
-
-                        reply.data.drain(..idx);
-                        if reply.data.is_empty() {
-                            None
-                        } else {
-                            Some(Ok(reply))
-                        }
-                    }
-                }
+                trim_stale_live_data(xlat_reply(v), start_time)
             })
         })
     }

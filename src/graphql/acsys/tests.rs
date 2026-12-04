@@ -1027,3 +1027,99 @@ fn test_xlat_reply_propagates_malformed_payload_error() {
     let result = xlat_reply(Ok(rdg));
     assert!(result.is_err());
 }
+
+// -----------------------------------------------------------------------
+// trim_stale_live_data
+//
+// Regression test for the bug reported in the postmortem: DPM's
+// "device not found" notification arrives in-band as a `StatusReply`
+// stamped with a synthetic `now()` timestamp (see `reading_to_reply`).
+// When the live leg's `start_time` cutoff is in the future (an
+// explicit future `start_time`, or `validate_timestamp: true`), that
+// synthetic stamp is always "stale" relative to the cutoff, so
+// `connect_live`'s timestamp filter must not silently drop it --
+// doing so leaves the client with no error at all, just a
+// subscription that quietly ends (DPM never sends another reply for
+// that index once a status has been returned).
+
+fn status_reply(status: i16) -> global::DataReply {
+    global::DataReply {
+        ref_id: 0,
+        data: vec![global::DataInfo {
+            timestamp: now(),
+            result: global::DataType::StatusReply(global::StatusReply {
+                status,
+            }),
+        }],
+    }
+}
+
+fn scalar_reply(timestamp: f64, value: f64) -> global::DataReply {
+    global::DataReply {
+        ref_id: 0,
+        data: vec![global::DataInfo {
+            timestamp,
+            result: global::DataType::Scalar(global::Scalar {
+                scalar_value: value,
+            }),
+        }],
+    }
+}
+
+// A `StatusReply` (e.g. "device not found") must always be forwarded
+// to the client, even when its synthetic `now()` timestamp falls
+// before a future `start_time` cutoff -- it must never be silently
+// trimmed away like stale real data would be.
+#[test]
+fn test_trim_stale_live_data_forwards_status_reply_past_future_cutoff() {
+    let future_cutoff = now() + 3_600.0; // one hour in the future
+    let reply = Ok(status_reply(-3315));
+
+    let result = trim_stale_live_data(reply, future_cutoff);
+
+    let reply = result
+        .expect("a StatusReply must never be dropped by the stale filter")
+        .expect("a StatusReply is not a transport error");
+
+    assert_eq!(reply.data.len(), 1);
+    assert!(matches!(
+        reply.data[0].result,
+        global::DataType::StatusReply(global::StatusReply { status: -3315 })
+    ));
+}
+
+// Normal (non-status) data that genuinely predates the cutoff must
+// still be trimmed -- no regression on the happy path this filter
+// exists for.
+#[test]
+fn test_trim_stale_live_data_still_trims_stale_scalar_data() {
+    let cutoff = 100.0;
+    let reply = Ok(scalar_reply(50.0, 1.0));
+
+    let result = trim_stale_live_data(reply, cutoff);
+
+    assert!(result.is_none());
+}
+
+// Scalar data at or after the cutoff is forwarded unchanged.
+#[test]
+fn test_trim_stale_live_data_forwards_fresh_scalar_data() {
+    let cutoff = 100.0;
+    let reply = Ok(scalar_reply(150.0, 1.0));
+
+    let result = trim_stale_live_data(reply, cutoff);
+
+    let reply = result.unwrap().unwrap();
+    assert_eq!(reply.data.len(), 1);
+}
+
+// A transport-level error must always be forwarded immediately,
+// regardless of `start_time`.
+#[test]
+fn test_trim_stale_live_data_forwards_transport_error() {
+    let reply: DataReplyResult = Err(Error::new("boom"));
+
+    let result = trim_stale_live_data(reply, 100.0);
+
+    assert_eq!(result.unwrap().unwrap_err().message, "boom");
+}
