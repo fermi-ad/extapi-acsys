@@ -31,14 +31,21 @@
 //
 // ACNET's data logger is the sole authority on whether an ACNET
 // device exists: if it resolves to `NotFound` without ever winning,
-// a single "device not found" error is yielded, regardless of what
-// the EPICS side resolved to (EPICS's HTTP endpoint answers a plain
-// `200 OK`/empty array for any PV it doesn't recognize, so it has no
-// way to meaningfully disagree). Any other combination -- including
-// EPICS saying `NotFound` while ACNET says `Empty` -- means the
-// device is valid and the race ends as a normal, empty, successful
-// stream (`Ready(None)`, no error). See `resolve_race` for the exact
-// rule.
+// the race forwards a single, synthetic `StatusReply` item carrying
+// the `NOT_FOUND` status code -- exactly the same in-band shape DPM
+// itself uses for this condition (see `reading_to_reply`) -- and
+// then closes, regardless of what the EPICS side resolved to
+// (EPICS's HTTP endpoint answers a plain `200 OK`/empty array for
+// any PV it doesn't recognize, so it has no way to meaningfully
+// disagree). This is *not* a transport-level `Err`: "device not
+// found" is ordinary, successful data as far as DPM's protocol is
+// concerned, and every other stage of this pipeline (and the
+// GraphQL schema's `StatusReply` union member) expects to see it
+// that way, not as a subscription error. Any other combination --
+// including EPICS saying `NotFound` while ACNET says `Empty` --
+// means the device is valid and the race ends as a normal, empty,
+// successful stream (`Ready(None)`). See `resolve_race` for the
+// exact rule.
 //
 // A transport-level `Err` from either side is fatal and short-
 // circuits the whole race, telling the client which archiver(s)
@@ -213,15 +220,30 @@ fn combine_errors(epics: Option<Error>, acnet: Option<Error>) -> Error {
 // (It's kept as a parameter purely so callers don't need special-
 // casing at each of the three call sites below.)
 //
-// Consequently: ACNET reporting `NotFound` is -- on its own -- a
-// "device not found" error. Any other combination (including EPICS
+// Consequently: ACNET reporting `NotFound` is -- on its own -- reason
+// to forward a single, synthetic `StatusReply` item carrying the
+// `not_found` status code (the same in-band shape DPM itself uses
+// for this condition) and then close, exactly as if ACNET's own
+// stream had produced that sentinel and the race had never been
+// involved. This is deliberately *not* an `Err`: every other stage
+// of this pipeline, and the GraphQL schema's `StatusReply` union
+// member, expect "device not found" to arrive as ordinary data, not
+// as a subscription error. Any other combination (including EPICS
 // saying `NotFound` while ACNET says `Empty`) means the device is
 // valid and simply has no data in this range.
 fn resolve_race(
-    _epics: Outcome, acnet: Outcome,
+    _epics: Outcome, acnet: Outcome, not_found: i16,
 ) -> Poll<Option<DataReplyResult>> {
     if acnet == Outcome::NotFound {
-        Poll::Ready(Some(Err(Error::new("device not found"))))
+        Poll::Ready(Some(Ok(global::DataReply {
+            ref_id: 0,
+            data: vec![global::DataInfo {
+                timestamp: 0.0,
+                result: global::DataType::StatusReply(global::StatusReply {
+                    status: not_found,
+                }),
+            }],
+        })))
     } else {
         Poll::Ready(None)
     }
@@ -291,7 +313,7 @@ where
                 }
 
                 (Classified::Resolved(e), Classified::Resolved(a)) => {
-                    resolve_race(e, a)
+                    resolve_race(e, a, NOT_FOUND)
                 }
                 (Classified::Resolved(outcome), Classified::Pending) => {
                     *this = ArchiveRace::EpicsSettled { outcome, acnet };
@@ -319,7 +341,7 @@ where
                         Poll::Ready(Some(Err(combine_errors(None, Some(a)))))
                     }
                     Classified::Resolved(a_outcome) => {
-                        resolve_race(outcome, a_outcome)
+                        resolve_race(outcome, a_outcome, NOT_FOUND)
                     }
                     Classified::Pending => {
                         *this = ArchiveRace::EpicsSettled { outcome, acnet };
@@ -338,7 +360,7 @@ where
                         Poll::Ready(Some(Err(combine_errors(Some(e), None))))
                     }
                     Classified::Resolved(e_outcome) => {
-                        resolve_race(e_outcome, outcome)
+                        resolve_race(e_outcome, outcome, NOT_FOUND)
                     }
                     Classified::Pending => {
                         *this = ArchiveRace::AcnetSettled { epics, outcome };
@@ -422,6 +444,15 @@ mod test {
         }
     }
 
+    fn status_info(code: i16) -> global::DataInfo {
+        global::DataInfo {
+            timestamp: 0.0,
+            result: global::DataType::StatusReply(global::StatusReply {
+                status: code,
+            }),
+        }
+    }
+
     fn ok(ts: f64) -> super::DataReplyResult {
         Ok(global::DataReply {
             ref_id: 0,
@@ -439,12 +470,7 @@ mod test {
     fn status(code: i16) -> super::DataReplyResult {
         Ok(global::DataReply {
             ref_id: 0,
-            data: vec![global::DataInfo {
-                timestamp: 0.0,
-                result: global::DataType::StatusReply(global::StatusReply {
-                    status: code,
-                }),
-            }],
+            data: vec![status_info(code)],
         })
     }
 
@@ -540,14 +566,17 @@ mod test {
     // -----------------------------------------------------------------------
     // Not-found / empty semantics
 
+    // "Device not found" is ordinary, successful data -- the same
+    // in-band `StatusReply` shape DPM itself uses -- never a
+    // transport-level `Err`. See `resolve_race`'s doc comment.
     #[tokio::test]
-    async fn test_both_not_found_yields_device_not_found_error() {
+    async fn test_both_not_found_yields_not_found_status_reply() {
         let epics = stream::iter(vec![not_found()]);
         let acnet = stream::iter(vec![not_found()]);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
-        let e = s.next().await.unwrap().unwrap_err();
-        assert_eq!(e.message, "device not found");
+        let item = s.next().await.unwrap().unwrap();
+        assert_eq!(item.data, vec![status_info(NOT_FOUND)]);
         assert!(s.next().await.is_none());
     }
 
@@ -588,15 +617,20 @@ mod test {
     // successful, empty stream: no data, no error, just a quiet
     // `complete` -- which is precisely the symptom reported.
     //
-    // ACNET's verdict must be trusted on its own.
+    // ACNET's verdict must be trusted on its own, and forwarded the
+    // same way DPM itself reports it: as an in-band `StatusReply`
+    // item, not a transport-level `Err` (a subsequent fix -- see the
+    // second regression test below -- corrected an initial attempt
+    // that reported it as an `Err`, which GraphQL clients querying
+    // the `StatusReply` union member would never see).
     #[tokio::test]
-    async fn test_epics_empty_acnet_not_found_yields_device_not_found_error() {
+    async fn test_epics_empty_acnet_not_found_yields_not_found_status_reply() {
         let epics = stream::iter(vec![empty()]);
         let acnet = stream::iter(vec![not_found()]);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
-        let e = s.next().await.unwrap().unwrap_err();
-        assert_eq!(e.message, "device not found");
+        let item = s.next().await.unwrap().unwrap();
+        assert_eq!(item.data, vec![status_info(NOT_FOUND)]);
         assert!(s.next().await.is_none());
     }
 
@@ -798,7 +832,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_e2e_both_not_found_yields_single_terminal_error() {
+    async fn test_e2e_both_not_found_yields_not_found_status_reply() {
         let epics = stream::iter(vec![not_found()]);
         let acnet = stream::iter(vec![not_found()]);
         let raced = race_archives::<NOT_FOUND, _, _>(epics, acnet);
@@ -809,8 +843,8 @@ mod test {
         let token = CancellationToken::new();
         let mut s = with_shutdown(ended, token);
 
-        let err = s.next().await.unwrap().unwrap_err();
-        assert_eq!(err.message, "device not found");
+        let item = s.next().await.unwrap().unwrap();
+        assert_eq!(item.data, vec![status_info(NOT_FOUND)]);
         assert!(s.next().await.is_none());
     }
 
