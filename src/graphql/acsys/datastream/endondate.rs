@@ -1,6 +1,4 @@
-use super::DataReplyResult;
-#[cfg(test)]
-use super::global;
+use super::{DataReplyResult, global};
 use futures::{Stream, future::Either};
 use futures_util::StreamExt;
 use std::{collections::HashSet, pin::Pin, task::Poll};
@@ -65,16 +63,28 @@ where
                     break Poll::Ready(Some(Err(e)));
                 }
                 Poll::Ready(Some(Ok(mut v))) => {
-                    // Find the starting point in the data in which the
-                    // timestamp is less than or equal to the last one seen.
+                    // Drop any reading past `end_date` -- except a
+                    // `StatusReply`, which is DPM's in-band "device
+                    // not found"/error notification (see
+                    // `reading_to_reply`) rather than real device
+                    // data. It's stamped with a synthetic `now()`
+                    // timestamp, which for any historical/archived
+                    // query (where `end_date` is necessarily in the
+                    // past) is always later than `end_date` -- so
+                    // without this exemption it would always be
+                    // truncated away, silently discarding DPM's
+                    // report and leaving the client with no data and
+                    // no error at all. This mirrors the exemption
+                    // `DataMerge::filter_and_update_latest` already
+                    // applies one stage earlier in the pipeline.
 
-                    let start_index = v.data[..].partition_point(|info| {
+                    v.data.retain(|info| {
                         info.timestamp <= self.end_date
+                            || matches!(
+                                info.result,
+                                global::DataType::StatusReply(_)
+                            )
                     });
-
-                    // Remove any readings that have already been sent.
-
-                    v.data.truncate(start_index);
 
                     // If the data is empty, then we need to remove the
                     // ref ID from our set to mark that device as complete.
@@ -515,5 +525,69 @@ mod test {
         assert_eq!(err.message, "pass-through failure");
 
         assert!(s.next().await.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression test for a real bug (see postmortem / live-reproduction):
+    // DPM's in-band "device not found"/error `StatusReply` (see
+    // `reading_to_reply`) is stamped with a synthetic `now()` timestamp,
+    // not a real data timestamp. For any historical/archived query --
+    // where `end_date` is necessarily in the past -- that synthetic
+    // "now" timestamp is always *greater* than `end_date`, so this
+    // stage's `partition_point(|info| info.timestamp <= self.end_date)`
+    // truncates it away just like genuinely-too-late real data. The
+    // whole item becomes empty and is silently dropped, and the client
+    // sees the subscription quietly `complete` with no items and no
+    // error at all -- even though DPM clearly reported a problem.
+    //
+    // `StatusReply` items must be exempt from this truncation, exactly
+    // like `DataMerge::filter_and_update_latest` already exempts them
+    // one stage earlier in the pipeline.
+    // Stands in for `reading_to_reply`'s synthetic `now()` timestamp:
+    // any value far later than every `end_date` used by these tests.
+    const SYNTHETIC_NOW: f64 = 1_000_000_000.0;
+
+    fn status_info(code: i16) -> global::DataInfo {
+        global::DataInfo {
+            timestamp: SYNTHETIC_NOW,
+            result: global::DataType::StatusReply(global::StatusReply {
+                status: code,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_status_reply_survives_past_end_date() {
+        use futures::stream::{self, StreamExt};
+
+        // end_date is far in the past; the StatusReply's synthetic
+        // `now()` timestamp is necessarily far later than it.
+        let past_end_date = 100.0;
+        let input = vec![ok(0, vec![status_info(-3312)])];
+        let mut s =
+            super::end_stream_at(stream::iter(input), 1, Some(past_end_date));
+
+        let r = s
+            .next()
+            .await
+            .expect("a StatusReply must never be silently dropped")
+            .unwrap();
+        assert_eq!(r.data, vec![status_info(-3312)]);
+    }
+
+    // A `StatusReply` mixed in with real, too-late data: the real data
+    // is still truncated away, but the status survives.
+    #[tokio::test]
+    async fn test_status_reply_survives_alongside_truncated_real_data() {
+        use futures::stream::{self, StreamExt};
+
+        let past_end_date = 100.0;
+        let input =
+            vec![ok(0, vec![data_info(1_000_000.0), status_info(-3312)])];
+        let mut s =
+            super::end_stream_at(stream::iter(input), 1, Some(past_end_date));
+
+        let r = s.next().await.unwrap().unwrap();
+        assert_eq!(r.data, vec![status_info(-3312)]);
     }
 }
