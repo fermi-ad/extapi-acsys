@@ -29,12 +29,16 @@
 // subsequent item is forwarded from the winner, unmodified, exactly
 // as if the loser never existed.
 //
-// If *both* sides resolve to `NotFound` without either ever winning,
-// the device genuinely doesn't exist in either archiver and a single
-// "device not found" error is yielded. If at least one side resolves
-// to `Empty`, the device is valid but simply has no data in the
-// requested range -- the race ends as a normal, empty, successful
-// stream (`Ready(None)`, no error).
+// ACNET's data logger is the sole authority on whether an ACNET
+// device exists: if it resolves to `NotFound` without ever winning,
+// a single "device not found" error is yielded, regardless of what
+// the EPICS side resolved to (EPICS's HTTP endpoint answers a plain
+// `200 OK`/empty array for any PV it doesn't recognize, so it has no
+// way to meaningfully disagree). Any other combination -- including
+// EPICS saying `NotFound` while ACNET says `Empty` -- means the
+// device is valid and the race ends as a normal, empty, successful
+// stream (`Ready(None)`, no error). See `resolve_race` for the exact
+// rule.
 //
 // A transport-level `Err` from either side is fatal and short-
 // circuits the whole race, telling the client which archiver(s)
@@ -193,13 +197,30 @@ fn combine_errors(epics: Option<Error>, acnet: Option<Error>) -> Error {
     Error::new(message)
 }
 
-// Both sides have now settled without either winning: "not found" on
-// both means the device doesn't exist in either archiver; anything
-// else means at least one side simply has no data in this range.
+// Both sides have now settled without either winning.
+//
+// ACNET's data logger -- reached through DPM, the same service that
+// answers every other DPM request for this device -- is the sole
+// authority on whether an ACNET-namespace device exists at all: its
+// `NotFound` (DPM's `-3315` "unknown device" status) is explicit and
+// unambiguous. The EPICS archiver, by contrast, is an independently
+// populated historical archive with no authority over the ACNET
+// device namespace; its HTTP endpoint answers a plain `200 OK` with
+// an empty data array for *any* PV it doesn't recognize, so it can
+// never reliably distinguish "valid device, no data in this range"
+// from "never heard of this PV" -- `epics`'s `Outcome` therefore
+// carries no information that should ever override ACNET's verdict.
+// (It's kept as a parameter purely so callers don't need special-
+// casing at each of the three call sites below.)
+//
+// Consequently: ACNET reporting `NotFound` is -- on its own -- a
+// "device not found" error. Any other combination (including EPICS
+// saying `NotFound` while ACNET says `Empty`) means the device is
+// valid and simply has no data in this range.
 fn resolve_race(
-    epics: Outcome, acnet: Outcome,
+    _epics: Outcome, acnet: Outcome,
 ) -> Poll<Option<DataReplyResult>> {
-    if epics == Outcome::NotFound && acnet == Outcome::NotFound {
+    if acnet == Outcome::NotFound {
         Poll::Ready(Some(Err(Error::new("device not found"))))
     } else {
         Poll::Ready(None)
@@ -548,12 +569,34 @@ mod test {
         assert!(s.next().await.is_none());
     }
 
+    // Regression test (see postmortem / bug report): ACNET's own data
+    // logger is the sole authority on whether an ACNET device exists
+    // at all -- its `-3315` "unknown device" status is explicit and
+    // unambiguous. The EPICS archiver's HTTP endpoint, by contrast,
+    // responds with a plain `200 OK` and an empty data array for
+    // *any* PV it doesn't recognize -- it has no reliable way to
+    // distinguish "valid device, no data in this range" from "never
+    // heard of this PV". That means EPICS's side will almost always
+    // classify as `Empty`, never `NotFound`, regardless of whether
+    // the device is real.
+    //
+    // The previous `resolve_race` required *both* sides to agree on
+    // `NotFound` before reporting "device not found", so ACNET's
+    // authoritative verdict was silently discarded whenever EPICS
+    // merely shrugged with an empty response -- exactly this
+    // scenario. The subscription would then close as a normal,
+    // successful, empty stream: no data, no error, just a quiet
+    // `complete` -- which is precisely the symptom reported.
+    //
+    // ACNET's verdict must be trusted on its own.
     #[tokio::test]
-    async fn test_epics_empty_acnet_not_found_is_successful_empty_stream() {
+    async fn test_epics_empty_acnet_not_found_yields_device_not_found_error() {
         let epics = stream::iter(vec![empty()]);
         let acnet = stream::iter(vec![not_found()]);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
+        let e = s.next().await.unwrap().unwrap_err();
+        assert_eq!(e.message, "device not found");
         assert!(s.next().await.is_none());
     }
 
