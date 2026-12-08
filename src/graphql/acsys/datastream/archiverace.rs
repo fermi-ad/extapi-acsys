@@ -43,9 +43,11 @@
 // GraphQL schema's `StatusReply` union member) expects to see it
 // that way, not as a subscription error. Any other combination --
 // including EPICS saying `NotFound` while ACNET says `Empty` --
-// means the device is valid and the race ends as a normal, empty,
-// successful stream (`Ready(None)`). See `resolve_race` for the
-// exact rule.
+// means the device is valid and the race ends as a normal,
+// successful, empty stream: one final `DataReply` carrying an empty
+// `data` vec (the same sentinel shape `ArchiveStream` itself uses
+// for "device exists, no data in range"), then closes. See
+// `resolve_race` for the exact rule.
 //
 // A transport-level `Err` from either side is fatal and short-
 // circuits the whole race, telling the client which archiver(s)
@@ -230,7 +232,25 @@ fn combine_errors(epics: Option<Error>, acnet: Option<Error>) -> Error {
 // member, expect "device not found" to arrive as ordinary data, not
 // as a subscription error. Any other combination (including EPICS
 // saying `NotFound` while ACNET says `Empty`) means the device is
-// valid and simply has no data in this range.
+// valid and simply has no data in this range -- and that outcome
+// must *also* be signaled with one final, explicit empty-`data`
+// `DataReply` rather than simply closing the stream outright
+// (`Ready(None)`), for the same reason `ArchiveStream` always
+// forwards its own empty-array sentinel instead of just letting its
+// inner stream run dry: callers downstream (in particular
+// `DataMerge`, keyed per-device by `ref_id` when several devices'
+// races are multiplexed together via `StreamMap` in
+// `accelerator_data`) rely on seeing that sentinel *for this
+// specific device* to flip its `DataChannel` out of buffering mode.
+// A bare `Ready(None)` here, by contrast, only tells the outer
+// `StreamMap` that this one device's entry has closed -- `DataMerge`
+// never observes an item for it at all, so that device's channel
+// stays stuck in `Buffering` until *every other* device's race also
+// finishes (see `DataMerge::poll_next`'s `archived.is_none()`
+// check), silently accumulating that device's live data until the
+// per-device buffer cap is hit and the whole merged subscription is
+// torn down with an overflow error -- for every device, not just the
+// one that was empty.
 fn resolve_race(
     _epics: Outcome, acnet: Outcome, not_found: i16,
 ) -> Poll<Option<DataReplyResult>> {
@@ -245,7 +265,10 @@ fn resolve_race(
             }],
         })))
     } else {
-        Poll::Ready(None)
+        Poll::Ready(Some(Ok(global::DataReply {
+            ref_id: 0,
+            data: vec![],
+        })))
     }
 }
 
@@ -580,12 +603,23 @@ mod test {
         assert!(s.next().await.is_none());
     }
 
+    // An empty result is still a *terminal item*, not a silent close:
+    // the race must emit one final `DataReply` with an empty `data`
+    // vec (the same sentinel `ArchiveStream` itself uses) before
+    // closing, so that per-device consumers multiplexing several
+    // devices' races together (see `DataMerge`/`StreamMap` in
+    // `accelerator_data`) can tell this specific device's archive is
+    // done rather than mistaking a bare close for "nothing happened
+    // yet". See `resolve_race`'s doc comment and the regression test
+    // below for the full failure mode this guards against.
     #[tokio::test]
     async fn test_both_empty_yields_successful_empty_stream() {
         let epics = stream::iter(Vec::<super::DataReplyResult>::new());
         let acnet = stream::iter(Vec::<super::DataReplyResult>::new());
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
+        let item = s.next().await.unwrap().unwrap();
+        assert!(item.data.is_empty());
         assert!(s.next().await.is_none());
     }
 
@@ -595,6 +629,8 @@ mod test {
         let acnet = stream::iter(vec![empty()]);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
+        let item = s.next().await.unwrap().unwrap();
+        assert!(item.data.is_empty());
         assert!(s.next().await.is_none());
     }
 
@@ -870,6 +906,115 @@ mod test {
         }
 
         assert_eq!(all_data, vec![data_info(1.0)]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression test (code-review finding): a successful-but-empty
+    // race used to close with a bare `Ready(None)` instead of
+    // emitting the same empty-`data` sentinel every other
+    // empty/closed archive source in this pipeline emits (see
+    // `ArchiveStream`). That's harmless when exactly one device is
+    // being streamed, but fatal once several devices' races are
+    // multiplexed together via `StreamMap` -- exactly how
+    // `accelerator_data` wires a multi-device `accelerator_data`
+    // query together (see `acsys.rs`'s `s_archived` construction).
+    // `StreamMap` simply drops the entry for whichever device closed
+    // without ever producing an item, so `DataMerge` never sees *any*
+    // archive item for that device's `ref_id` and its `DataChannel`
+    // is left in `Buffering` forever -- it can only be unstuck once
+    // *every other* device's archive race has also finished (see
+    // `DataMerge::poll_next`'s `this.archived.is_none()` check).
+    // Meanwhile that device's live data keeps silently accumulating,
+    // unbounded, in its per-device buffer -- eventually overflowing
+    // it and tearing down the *entire* merged subscription (every
+    // device, not just the empty one) with an `Err`.
+    //
+    // This test reproduces the scenario directly: two devices share
+    // one multiplexed archive stream (`StreamMap`), wired together
+    // exactly like `accelerator_data` does. Device 0's race resolves
+    // to "empty" on the very first poll; device 1's race never
+    // resolves at all (standing in for a device whose archive query
+    // is still in flight). Device 0's live data must still be
+    // delivered promptly -- it must not be starved waiting on device
+    // 1's unrelated, still-pending archive race.
+    #[tokio::test]
+    async fn test_empty_race_in_multi_device_streammap_does_not_starve_sibling_live_data()
+     {
+        // Each device's race is boxed into the same trait-object type
+        // before being handed to `StreamMap`, exactly as
+        // `accelerator_data` would need to if its devices' concrete
+        // epics/acnet stream types ever differed -- `StreamMap`
+        // requires every entry to share one concrete `Stream` type,
+        // and `race_archives`'s own return type is an opaque `impl
+        // Stream` whose identity depends on its input streams'
+        // concrete types.
+
+        // Device 0: both archivers resolve to "empty" immediately.
+        let dev0_epics = stream::iter(Vec::<super::DataReplyResult>::new());
+        let dev0_acnet = stream::iter(Vec::<super::DataReplyResult>::new());
+        let dev0_race: Pin<
+            Box<dyn futures::Stream<Item = super::DataReplyResult> + Send>,
+        > = Box::pin(race_archives::<NOT_FOUND, _, _>(dev0_epics, dev0_acnet));
+
+        // Device 1: neither archiver ever resolves -- stands in for a
+        // device whose archive query is still in flight.
+        let dev1_epics = stream::pending::<super::DataReplyResult>();
+        let dev1_acnet = stream::pending::<super::DataReplyResult>();
+        let dev1_race: Pin<
+            Box<dyn futures::Stream<Item = super::DataReplyResult> + Send>,
+        > = Box::pin(race_archives::<NOT_FOUND, _, _>(dev1_epics, dev1_acnet));
+
+        // Multiplex both devices' races together keyed by `ref_id`,
+        // exactly as `accelerator_data` does via `tokio_stream::
+        // StreamMap`.
+        let mut streams = tokio_stream::StreamMap::new();
+        streams.insert(0i32, dev0_race);
+        streams.insert(1i32, dev1_race);
+
+        let archived =
+            tokio_stream::StreamExt::map(
+                streams,
+                |(id, result)| match result {
+                    Ok(mut reply) => {
+                        reply.ref_id = id;
+                        Ok(reply)
+                    }
+                    Err(e) => Err(e),
+                },
+            );
+
+        // Device 0's live data arrives "concurrently" with the
+        // archive race -- it must be buffered only until device 0's
+        // own archive sentinel arrives, never until device 1 settles.
+        let live_input = vec![Ok(global::DataReply {
+            ref_id: 0,
+            data: vec![data_info(1.0)],
+        })];
+
+        let mut s = merge(Some(archived), Some(stream::iter(live_input)));
+
+        // Device 0's live data must be delivered -- proving its
+        // empty archive sentinel reached `DataMerge` and flipped its
+        // channel out of buffering, without ever waiting on device
+        // 1's archive race (which never resolves). Before the fix,
+        // this would hang forever (no sentinel ever reaches
+        // `DataMerge` for device 0), so the bounded timeout is what
+        // turns that hang into a clean test failure instead of a
+        // stuck test suite.
+        let item = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            s.next(),
+        )
+        .await
+        .expect(
+            "device 0's live data must not be starved by device 1's \
+             still-pending archive race",
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(item.ref_id, 0);
+        assert_eq!(item.data, vec![data_info(1.0)]);
     }
 
     // -----------------------------------------------------------------------
