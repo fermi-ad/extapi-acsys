@@ -185,7 +185,9 @@ impl From<DevValue> for device::Value {
                     )),
                 })
             })
-            .unwrap_or_default()
+            .unwrap_or_else(|| device::Value {
+                value: Some(device::value::Value::Raw(vec![])),
+            })
     }
 }
 
