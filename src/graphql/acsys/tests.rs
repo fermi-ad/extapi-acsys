@@ -1123,3 +1123,59 @@ fn test_trim_stale_live_data_forwards_transport_error() {
 
     assert_eq!(result.unwrap().unwrap_err().message, "boom");
 }
+
+// -----------------------------------------------------------------------
+// is_epics_transport_failure
+//
+// Code-review finding: classifying EPICS 5xx/401/403 responses as
+// the "device not found" sentinel lets a genuine EPICS outage or bad
+// credential hide behind a successful-looking empty race result
+// whenever ACNET also comes back empty. These tests pin down the
+// exact status-code boundary `is_epics_transport_failure` must
+// enforce so that regression can't creep back in silently.
+
+#[test]
+fn test_is_epics_transport_failure_server_errors_are_failures() {
+    for code in [500u16, 502, 503, 599] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(
+            is_epics_transport_failure(status),
+            "HTTP {code} must be treated as a transport failure"
+        );
+    }
+}
+
+#[test]
+fn test_is_epics_transport_failure_auth_failures_are_failures() {
+    for code in [401u16, 403] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(
+            is_epics_transport_failure(status),
+            "HTTP {code} must be treated as a transport failure"
+        );
+    }
+}
+
+// A non-2xx status that is neither a server error nor an auth
+// failure (e.g. 404, the conventional "no such PV" response) must
+// still be classified as the "not found" sentinel, not a transport
+// failure -- this is the normal, successful "unknown device" path
+// this function must not disturb.
+#[test]
+fn test_is_epics_transport_failure_not_found_style_codes_are_not_failures() {
+    for code in [400u16, 404, 429] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(
+            !is_epics_transport_failure(status),
+            "HTTP {code} must NOT be treated as a transport failure"
+        );
+    }
+}
+
+// A successful status is never a transport failure (the function is
+// only ever called on the non-2xx path, but this guards the
+// boundary explicitly).
+#[test]
+fn test_is_epics_transport_failure_success_is_not_a_failure() {
+    assert!(!is_epics_transport_failure(reqwest::StatusCode::OK));
+}

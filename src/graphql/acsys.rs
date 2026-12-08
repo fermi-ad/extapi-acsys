@@ -630,6 +630,32 @@ fn transform_event(event: ArchiverEvent) -> global::DataReply {
     }
 }
 
+// Classifies a non-2xx HTTP status returned by the EPICS archiver
+// into either a transport-level failure or the in-band "device not
+// found" sentinel `epics_archived_data` synthesizes for `race_
+// archives` (see that module's doc comment). EPICS's own archiver
+// API answers a plain `200 OK` with an empty data array for any PV
+// it genuinely doesn't recognize, so a non-2xx response here is
+// never "no such PV" -- it means something is wrong with the
+// request or connection itself.
+//
+// Two cases are especially important to keep out of the "not found"
+// sentinel: server errors (5xx) and authentication/authorization
+// failures (401 Unauthorized, 403 Forbidden). Folding either into
+// "not found" would let a transient EPICS outage, or a misconfigured
+// credential, silently masquerade as "this device has no data" --
+// and since `resolve_race` lets ACNET's own verdict override EPICS's
+// `NotFound`/`Empty` outcome unconditionally, a merely-empty ACNET
+// archive would then let the whole race complete successfully with
+// the client never learning that EPICS itself was broken. Reporting
+// these as a transport-level `Err` instead routes them through the
+// race's existing error-holding logic (its `EpicsErrored` state),
+// which surfaces them whenever ACNET can't settle the question on
+// its own.
+fn is_epics_transport_failure(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || matches!(status.as_u16(), 401 | 403)
+}
+
 // How long to wait, after the live-data gRPC stream is interrupted
 // (e.g. the DPM service was restarted), before attempting to
 // reconnect. This gives the restarting service a brief moment to
@@ -888,14 +914,28 @@ impl ACSysSubscriptions {
         )
         .await?;
 
-        // A non-2xx status is EPICS's equivalent of ACNET's "unknown
-        // device" status reply -- synthesize the same sentinel shape
-        // (a single `StatusReply`) so `race_archives` can recognize
-        // "not found" identically regardless of which archiver
-        // produced it, without needing to understand HTTP at all.
+        // A non-2xx status is, with two exceptions, EPICS's
+        // equivalent of ACNET's "unknown device" status reply --
+        // synthesize the same sentinel shape (a single `StatusReply`)
+        // so `race_archives` can recognize "not found" identically
+        // regardless of which archiver produced it, without needing
+        // to understand HTTP at all. The exceptions are server errors
+        // and authentication/authorization failures, which are
+        // genuine transport-level failures, not "no such PV" --
+        // see `is_epics_transport_failure`'s doc comment.
 
         if !response.status().is_success() {
             let status = response.status();
+
+            if is_epics_transport_failure(status) {
+                let msg = format!(
+                    "EPICS archiver returned HTTP {status} for {}",
+                    device_name(&device)
+                );
+
+                warn!("{msg}");
+                return Err(Error::new(msg));
+            }
 
             warn!(
                 "EPICS archiver returned {status} for {}",
