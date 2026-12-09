@@ -539,7 +539,7 @@ mod test {
         let epics = stream::iter(vec![ok(1.0), ok(2.0)]);
         let dropped = Arc::new(AtomicBool::new(false));
         let acnet = DropNotify::new(
-            stream::pending::<super::DataReplyResult>(),
+            stream::pending::<archive_race::DataReplyResult>(),
             dropped.clone(),
         );
 
@@ -559,7 +559,7 @@ mod test {
         let acnet = stream::iter(vec![ok(1.0), ok(2.0)]);
         let dropped = Arc::new(AtomicBool::new(false));
         let epics = DropNotify::new(
-            stream::pending::<super::DataReplyResult>(),
+            stream::pending::<archive_race::DataReplyResult>(),
             dropped.clone(),
         );
 
@@ -577,7 +577,7 @@ mod test {
     #[tokio::test]
     async fn test_additional_items_continue_through_the_winner() {
         let epics = stream::iter(vec![ok(1.0), ok(2.0), ok(3.0)]);
-        let acnet = stream::iter(Vec::<super::DataReplyResult>::new());
+        let acnet = stream::iter(Vec::<archive_race::DataReplyResult>::new());
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
         assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
@@ -614,8 +614,8 @@ mod test {
     // below for the full failure mode this guards against.
     #[tokio::test]
     async fn test_both_empty_yields_successful_empty_stream() {
-        let epics = stream::iter(Vec::<super::DataReplyResult>::new());
-        let acnet = stream::iter(Vec::<super::DataReplyResult>::new());
+        let epics = stream::iter(Vec::<archive_race::DataReplyResult>::new());
+        let acnet = stream::iter(Vec::<archive_race::DataReplyResult>::new());
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
         let item = s.next().await.unwrap().unwrap();
@@ -677,7 +677,7 @@ mod test {
         // and must be forwarded as a win -- unchanged from the
         // pre-race behavior of `ArchiveStream`.
         let acnet = stream::iter(vec![status(42)]);
-        let epics = stream::pending::<super::DataReplyResult>();
+        let epics = stream::pending::<archive_race::DataReplyResult>();
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
         let item = s.next().await.unwrap().unwrap();
@@ -714,7 +714,8 @@ mod test {
     #[tokio::test]
     async fn test_error_does_not_resolve_race_while_other_side_still_pending() {
         let epics = stream::iter(vec![Err(Error::new("connection refused"))]);
-        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(1);
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<archive_race::DataReplyResult>(1);
         let acnet = ReceiverStream::new(rx);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
@@ -729,7 +730,8 @@ mod test {
     #[tokio::test]
     async fn test_acnet_wins_on_a_later_poll_after_epics_already_errored() {
         let epics = stream::iter(vec![Err(Error::new("connection refused"))]);
-        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(2);
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<archive_race::DataReplyResult>(2);
         let acnet = ReceiverStream::new(rx);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
@@ -767,7 +769,8 @@ mod test {
     async fn test_epics_error_then_acnet_resolves_without_winning_reports_epics_error()
      {
         let epics = stream::iter(vec![Err(Error::new("connection refused"))]);
-        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(1);
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<archive_race::DataReplyResult>(1);
         let acnet = ReceiverStream::new(rx);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
@@ -790,7 +793,8 @@ mod test {
     async fn test_acnet_error_then_epics_resolves_without_winning_reports_acnet_error()
      {
         let acnet = stream::iter(vec![Err(Error::new("connection refused"))]);
-        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(1);
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<archive_race::DataReplyResult>(1);
         let epics = ReceiverStream::new(rx);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
@@ -813,7 +817,8 @@ mod test {
         // afterwards. Since EPICS never errored, only ACNET's
         // failure should be reported.
         let epics = stream::iter(vec![empty()]);
-        let (tx, rx) = tokio::sync::mpsc::channel::<super::DataReplyResult>(1);
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<archive_race::DataReplyResult>(1);
         let acnet = ReceiverStream::new(rx);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
@@ -850,11 +855,13 @@ mod test {
     #[tokio::test]
     async fn test_e2e_winning_side_data_flows_through_full_pipeline() {
         let epics = stream::iter(vec![ok(1.0), ok(2.0), empty()]);
-        let acnet = stream::pending::<super::DataReplyResult>();
+        let acnet = stream::pending::<archive_race::DataReplyResult>();
         let raced = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
-        let merged =
-            merge(Some(raced), None::<stream::Pending<super::DataReplyResult>>);
+        let merged = merge(
+            Some(raced),
+            None::<stream::Pending<archive_race::DataReplyResult>>,
+        );
         let ended = end_stream_at(merged, 1, None);
         let token = CancellationToken::new();
         let mut s = with_shutdown(ended, token);
@@ -873,8 +880,10 @@ mod test {
         let acnet = stream::iter(vec![not_found()]);
         let raced = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
-        let merged =
-            merge(Some(raced), None::<stream::Pending<super::DataReplyResult>>);
+        let merged = merge(
+            Some(raced),
+            None::<stream::Pending<archive_race::DataReplyResult>>,
+        );
         let ended = end_stream_at(merged, 1, None);
         let token = CancellationToken::new();
         let mut s = with_shutdown(ended, token);
@@ -894,8 +903,10 @@ mod test {
         let acnet = stream::iter(vec![ok(1.0), empty()]);
         let raced = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
-        let merged =
-            merge(Some(raced), None::<stream::Pending<super::DataReplyResult>>);
+        let merged = merge(
+            Some(raced),
+            None::<stream::Pending<archive_race::DataReplyResult>>,
+        );
         let ended = end_stream_at(merged, 1, None);
         let token = CancellationToken::new();
         let mut s = with_shutdown(ended, token);
@@ -950,18 +961,26 @@ mod test {
         // concrete types.
 
         // Device 0: both archivers resolve to "empty" immediately.
-        let dev0_epics = stream::iter(Vec::<super::DataReplyResult>::new());
-        let dev0_acnet = stream::iter(Vec::<super::DataReplyResult>::new());
+        let dev0_epics =
+            stream::iter(Vec::<archive_race::DataReplyResult>::new());
+        let dev0_acnet =
+            stream::iter(Vec::<archive_race::DataReplyResult>::new());
         let dev0_race: Pin<
-            Box<dyn futures::Stream<Item = super::DataReplyResult> + Send>,
+            Box<
+                dyn futures::Stream<Item = archive_race::DataReplyResult>
+                    + Send,
+            >,
         > = Box::pin(race_archives::<NOT_FOUND, _, _>(dev0_epics, dev0_acnet));
 
         // Device 1: neither archiver ever resolves -- stands in for a
         // device whose archive query is still in flight.
-        let dev1_epics = stream::pending::<super::DataReplyResult>();
-        let dev1_acnet = stream::pending::<super::DataReplyResult>();
+        let dev1_epics = stream::pending::<archive_race::DataReplyResult>();
+        let dev1_acnet = stream::pending::<archive_race::DataReplyResult>();
         let dev1_race: Pin<
-            Box<dyn futures::Stream<Item = super::DataReplyResult> + Send>,
+            Box<
+                dyn futures::Stream<Item = archive_race::DataReplyResult>
+                    + Send,
+            >,
         > = Box::pin(race_archives::<NOT_FOUND, _, _>(dev1_epics, dev1_acnet));
 
         // Multiplex both devices' races together keyed by `ref_id`,
@@ -1042,7 +1061,7 @@ mod test {
         // Never resolves -- stands in for a slow/unreachable EPICS
         // archiver whose connect attempt hasn't timed out yet.
         let epics = lazy_connect(std::future::pending::<
-            Result<stream::Pending<super::DataReplyResult>, Error>,
+            Result<stream::Pending<archive_race::DataReplyResult>, Error>,
         >());
 
         // Resolves immediately with real data, exactly like a healthy

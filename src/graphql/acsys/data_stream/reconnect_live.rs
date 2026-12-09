@@ -369,9 +369,12 @@ mod test {
         let first =
             stream::iter(vec![ok(1.0), Err(Error::new("transport reset"))]);
         let mut s = reconnect_live(first, SHORT_DELAY, move || async move {
-            Err::<stream::Iter<std::vec::IntoIter<super::DataReplyResult>>, _>(
-                Error::new("reconnect refused"),
-            )
+            Err::<
+                stream::Iter<
+                    std::vec::IntoIter<reconnect_live::DataReplyResult>,
+                >,
+                _,
+            >(Error::new("reconnect refused"))
         });
 
         assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
@@ -520,15 +523,15 @@ mod test {
 
         let live_first =
             stream::iter(vec![Err(Error::new("live transport reset"))]);
-        let live = reconnect_live(
-            live_first,
-            SHORT_DELAY,
-            move || async move {
-                Err::<stream::Iter<std::vec::IntoIter<super::DataReplyResult>>, _>(
-                    Error::new("reconnect refused"),
-                )
-            },
-        );
+        let live =
+            reconnect_live(live_first, SHORT_DELAY, move || async move {
+                Err::<
+                    stream::Iter<
+                        std::vec::IntoIter<reconnect_live::DataReplyResult>,
+                    >,
+                    _,
+                >(Error::new("reconnect refused"))
+            });
 
         let merged = merge(Some(archive), Some(live));
         let ended = end_stream_at(merged, 1, None);

@@ -153,7 +153,7 @@ mod test {
             }),
         ];
 
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(100.0), data_info(110.0)]);
@@ -188,7 +188,7 @@ mod test {
             }),
         ];
 
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(100.0)]);
@@ -212,7 +212,7 @@ mod test {
                 data: vec![data_info(1.0)],
             }),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert!(r.data.is_empty());
@@ -234,7 +234,7 @@ mod test {
                 data: vec![data_info(1.0)],
             }),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![status_info(0.0)]);
@@ -262,7 +262,7 @@ mod test {
                 data: vec![data_info(3.0)],
             }),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(1.0)]);
@@ -286,7 +286,7 @@ mod test {
             }),
             sentinel(0),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         // The mixed packet must be forwarded as-is.
         let r = s.next().await.unwrap().unwrap();
@@ -305,8 +305,8 @@ mod test {
     // An empty source stream produces no items.
     #[tokio::test]
     async fn test_empty_source_stream() {
-        let input: Vec<super::DataReplyResult> = vec![];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let input: Vec<archive_stream::DataReplyResult> = vec![];
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         assert!(s.next().await.is_none());
     }
@@ -325,7 +325,7 @@ mod test {
                 data: vec![data_info(2.0)],
             }),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(1.0)]);
@@ -359,7 +359,7 @@ mod test {
                 data: vec![data_info(99.0)],
             }),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(1.0), data_info(2.0)]);
@@ -394,7 +394,7 @@ mod test {
             }),
             sentinel(0),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![waveform_info(10.0)]);
@@ -425,7 +425,7 @@ mod test {
             }),
             sentinel(7),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 7);
@@ -445,7 +445,7 @@ mod test {
     #[tokio::test]
     async fn test_polling_after_close_returns_none() {
         let input = [sentinel(0)];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         // Consume the sentinel.
         let r = s.next().await.unwrap().unwrap();
@@ -477,7 +477,7 @@ mod test {
                 data: vec![data_info(2.0)],
             }),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(1.0)]);
@@ -500,7 +500,7 @@ mod test {
                 data: vec![data_info(1.0)],
             }),
         ];
-        let mut s = super::as_archive_stream(stream::iter(input));
+        let mut s = archive_stream::as_archive_stream(stream::iter(input));
 
         let err = s.next().await.unwrap().unwrap_err();
         assert_eq!(err.message, "connection refused");

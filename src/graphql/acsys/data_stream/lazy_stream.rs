@@ -172,7 +172,7 @@ mod test {
     #[tokio::test]
     async fn test_failed_connect_yields_single_error_then_closes() {
         let mut s = lazy_connect(future::ready(Err::<
-            stream::Iter<std::vec::IntoIter<super::DataReplyResult>>,
+            stream::Iter<std::vec::IntoIter<lazy_stream::DataReplyResult>>,
             _,
         >(
             async_graphql::Error::new("connect failed"),

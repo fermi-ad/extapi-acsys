@@ -33,10 +33,10 @@ use super::types as global;
 
 // Pull in our local types.
 
-mod datastream;
+mod data_stream;
 pub mod types;
 
-use datastream::DataReplyResult;
+use data_stream::DataReplyResult;
 
 #[cfg(test)]
 mod tests;
@@ -704,7 +704,7 @@ impl ACSysSubscriptions {
     {
         let acquire = dpm::acquire_devices(&conn, token.as_ref(), drfs);
 
-        datastream::race_shutdown(
+        data_stream::race_shutdown(
             async { acquire.await.map_err(|e| Error::new(format!("{}", e))) },
             shutdown.as_ref(),
         )
@@ -760,7 +760,7 @@ impl ACSysSubscriptions {
 
         let initial = conn_fn().await?;
 
-        Ok(datastream::reconnect_live(
+        Ok(data_stream::reconnect_live(
             initial,
             LIVE_RECONNECT_DELAY,
             conn_fn,
@@ -896,7 +896,7 @@ impl ACSysSubscriptions {
         // found" result instead, since it is EPICS's way of saying
         // "no such PV" rather than a connectivity problem.
 
-        let response = datastream::race_shutdown(
+        let response = data_stream::race_shutdown(
             async {
                 match tokio::time::timeout(
                     EPICS_CONNECT_TIMEOUT,
@@ -1036,7 +1036,7 @@ impl ACSysSubscriptions {
         )
         .boxed();
 
-        Ok(Either::Right(datastream::group_scalars::<500, _>(strm)))
+        Ok(Either::Right(data_stream::group_scalars::<500, _>(strm)))
     }
 
     // Returns a stream containing archived data for a device from
@@ -1082,7 +1082,7 @@ impl ACSysSubscriptions {
 
         // Make the gRPC data request to DPM.
 
-        let s = datastream::race_shutdown(
+        let s = data_stream::race_shutdown(
             async {
                 dpm::acquire_devices(&conn, token.as_ref(), vec![drf])
                     .await
@@ -1092,10 +1092,9 @@ impl ACSysSubscriptions {
         )
         .await?;
 
-        Ok(datastream::as_archive_stream(tokio_stream::StreamExt::map(
-            s.into_inner(),
-            xlat_reply,
-        )))
+        Ok(data_stream::as_archive_stream(
+            tokio_stream::StreamExt::map(s.into_inner(), xlat_reply),
+        ))
     }
 
     // Races the EPICS archiver and the ACNET logger for the same
@@ -1130,18 +1129,18 @@ impl ACSysSubscriptions {
         let device = device.to_string();
 
         let epics =
-            datastream::lazy_connect(ACSysSubscriptions::epics_archived_data(
+            data_stream::lazy_connect(ACSysSubscriptions::epics_archived_data(
                 device.clone(),
                 start_time,
                 end_time,
                 shutdown.clone(),
             ));
         let acnet =
-            datastream::lazy_connect(ACSysSubscriptions::archived_data(
+            data_stream::lazy_connect(ACSysSubscriptions::archived_data(
                 conn, token, device, start_time, end_time, shutdown,
             ));
 
-        Ok(datastream::race_archives::<
+        Ok(data_stream::race_archives::<
             ACNET_DEVICE_NOT_FOUND_STATUS,
             _,
             _,
@@ -1452,7 +1451,7 @@ impl ACSysSubscriptions {
         // for why this matters for every network-connecting await in
         // this module).
 
-        let mut tclk = datastream::race_shutdown(
+        let mut tclk = data_stream::race_shutdown(
             async {
                 clock::subscribe(
                     global_config.clock.require()?,
@@ -1760,8 +1759,8 @@ live data."]
             None
         };
 
-        let strm = datastream::end_stream_at(
-            datastream::merge(s_archived, s_live),
+        let strm = data_stream::end_stream_at(
+            data_stream::merge(s_archived, s_live),
             total,
             end_time,
         );
@@ -1773,7 +1772,7 @@ live data."]
 
         Ok(match ctxt.data_opt::<CancellationToken>() {
             Some(token) => {
-                Box::pin(datastream::with_shutdown(strm, token.clone()))
+                Box::pin(data_stream::with_shutdown(strm, token.clone()))
                     as DataStream
             }
             None => Box::pin(strm) as DataStream,
@@ -1904,7 +1903,7 @@ is not included in the returned `data` array."]
 
         Ok(match ctxt.data_opt::<CancellationToken>() {
             Some(token) => {
-                Box::pin(datastream::with_shutdown(strm, token.clone()))
+                Box::pin(data_stream::with_shutdown(strm, token.clone()))
                     as PlotStream
             }
             None => strm,

@@ -1,4 +1,4 @@
-use super::{DataChannel, DataReplyResult, datachannel::BufferResult, global};
+use super::{DataChannel, DataReplyResult, data_channel::BufferResult, global};
 use async_graphql::Error;
 use futures::Stream;
 use futures_util::StreamExt;
