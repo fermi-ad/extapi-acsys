@@ -3,81 +3,56 @@
 // produces real data and dropping the other.
 //
 // Both inputs follow the shared `DataReplyResult` item contract (see
-// `datastream.rs`): a transport-level `Err` is terminal and must be
-// forwarded immediately. Beyond that, this combinator additionally
-// understands two different *non-error* terminal shapes a side can
-// produce once it's certain it has nothing more to offer:
+// `data_stream.rs`): a transport-level `Err` is terminal and must be
+// forwarded. Beyond that, a side can also settle *without* an error
+// in one of two ways:
 //
-//   - **Empty**: the stream closes (`Ready(None)`) having never
-//     produced a data item, or its final item carries an empty
-//     `data` vec (the sentinel `archived_data`/`ArchiveStream` use
-//     for "device exists, no data in this time range"). This is a
-//     perfectly valid, successful outcome -- *not* an error.
+//   - **Empty**: closes with no data item, or a final item with an
+//     empty `data` vec -- the sentinel `archived_data`/`ArchiveStream`
+//     use for "device exists, no data in this range". A normal,
+//     successful outcome.
 //
-//   - **NotFound**: the final (and only) item of the stream is a
-//     single `StatusReply` whose `status` equals the `NOT_FOUND`
-//     const generic parameter. For the ACNET logger this is the
-//     well-known "unknown device" code (-3315); for the EPICS
-//     archiver, `epics_archived_data` synthesizes the very same
-//     sentinel when the HTTP response comes back with a non-2xx
-//     status. Reusing one shared sentinel shape keeps this
-//     combinator agnostic to which concrete archiver it's racing.
+//   - **NotFound**: a single `StatusReply` item whose `status` equals
+//     the `NOT_FOUND` const generic parameter -- ACNET's "unknown
+//     device" code (-3315), which `epics_archived_data` also
+//     synthesizes for a non-2xx HTTP response, so this combinator
+//     stays agnostic to which archiver produced it.
 //
-// Any other non-empty item is real data: a "win" for that side. The
-// losing side's stream is dropped immediately (ending its connection
-// without waiting for it to resolve on its own), and every
-// subsequent item is forwarded from the winner, unmodified, exactly
-// as if the loser never existed.
+// Any other non-empty item is real data: a "win". The losing side's
+// stream is dropped immediately, and every later item is forwarded
+// from the winner unmodified.
 //
-// ACNET's data logger is the sole authority on whether an ACNET
-// device exists: if it resolves to `NotFound` without ever winning,
-// the race forwards a single, synthetic `StatusReply` item carrying
-// the `NOT_FOUND` status code -- exactly the same in-band shape DPM
-// itself uses for this condition (see `reading_to_reply`) -- and
-// then closes, regardless of what the EPICS side resolved to
-// (EPICS's HTTP endpoint answers a plain `200 OK`/empty array for
-// any PV it doesn't recognize, so it has no way to meaningfully
-// disagree). This is *not* a transport-level `Err`: "device not
-// found" is ordinary, successful data as far as DPM's protocol is
-// concerned, and every other stage of this pipeline (and the
-// GraphQL schema's `StatusReply` union member) expects to see it
-// that way, not as a subscription error. Any other combination --
-// including EPICS saying `NotFound` while ACNET says `Empty` --
-// means the device is valid and the race ends as a normal,
-// successful, empty stream: one final `DataReply` carrying an empty
-// `data` vec (the same sentinel shape `ArchiveStream` itself uses
-// for "device exists, no data in range"), then closes. See
+// ACNET is the sole authority on whether a device exists (EPICS
+// answers `200 OK`/empty for any PV it doesn't recognize, so it can
+// never meaningfully disagree). If ACNET settles to `NotFound`
+// without winning, the race forwards one synthetic `StatusReply`
+// carrying `NOT_FOUND` and closes, regardless of EPICS's outcome --
+// this is ordinary data, not an `Err`, matching how DPM itself
+// reports "not found" (see `reading_to_reply`) and how the GraphQL
+// `StatusReply` union expects to see it. Any other combination means
+// the device is valid: the race ends with one final empty-`data`
+// `DataReply` (as `ArchiveStream` does) and closes. See
 // `resolve_race` for the exact rule.
 //
-// A transport-level `Err` from either side is fatal and short-
-// circuits the whole race, telling the client which archiver(s)
-// failed -- but only once it's clear the other side can't answer on
-// its own. A `Win` from either side always takes absolute priority
-// over an `Err` from the other, even one observed in the very same
-// poll: if one archiver has real data, a connectivity problem with
-// the other is irrelevant and must never surface as an error.
-// Concretely: an error from one side is held onto (never reported
-// immediately) while the other side is still `Pending`, giving it
-// every chance to still win on a later poll. It's only reported once
-// the other side has itself conclusively settled without winning
-// (whether that's an error of its own -- combined into one message
-// -- or a non-winning `Resolved` outcome, which can't be trusted to
-// mean "not found"/"empty" without the errored side's agreement).
+// A `Win` always beats an `Err` from the other side, even one seen in
+// the same poll -- real data makes the other side's connectivity
+// problem irrelevant. An error is held rather than reported while the
+// other side is still `Pending`, giving it a chance to win later;
+// it's reported only once the other side has also conclusively
+// settled (with its own error, combined into one message, or a
+// non-winning outcome that can't be trusted without the errored
+// side's agreement).
 //
-// `ArchiveRace` is modeled directly as a state machine: each variant
-// holds only the fields that are actually meaningful in that state,
-// rather than a flat struct full of `Option`s whose validity depends
-// on each other. Advancing from one state to the next overwrites
-// `self` wholesale via `mem::replace`, so invalid combinations of
-// fields are simply unrepresentable.
+// `ArchiveRace` is a state machine: each variant holds only the
+// fields meaningful in that state (rather than an `Option`-laden flat
+// struct), and `mem::replace` advances `self` wholesale so invalid
+// field combinations are unrepresentable.
 //
-// The "unknown device" status code is a `const` generic parameter,
-// `NOT_FOUND`, rather than a plain field: every real caller always
-// races against exactly one such code (`ACNET_DEVICE_NOT_FOUND_
-// STATUS`), so there's no genuine runtime variability to carry
-// around -- threading it through every enum variant and every
-// `classify` call was pure ceremony for a value that's already a
-// compile-time constant one layer up.
+// `NOT_FOUND` is a `const` generic parameter rather than a plain
+// field since every real caller races against the same code
+// (`ACNET_DEVICE_NOT_FOUND_STATUS`) -- threading a runtime value
+// through every variant and `classify` call would be ceremony for
+// what's already a compile-time constant one layer up.
 
 use super::{DataReplyResult, global};
 use async_graphql::Error;
@@ -206,51 +181,21 @@ fn combine_errors(epics: Option<Error>, acnet: Option<Error>) -> Error {
     Error::new(message)
 }
 
-// Both sides have now settled without either winning.
+// Both sides have now settled without either winning. ACNET alone
+// decides whether the device exists (see the module doc comment);
+// `epics`'s outcome is kept as a parameter only so callers don't need
+// special-casing at each of the three call sites below.
 //
-// ACNET's data logger -- reached through DPM, the same service that
-// answers every other DPM request for this device -- is the sole
-// authority on whether an ACNET-namespace device exists at all: its
-// `NotFound` (DPM's `-3315` "unknown device" status) is explicit and
-// unambiguous. The EPICS archiver, by contrast, is an independently
-// populated historical archive with no authority over the ACNET
-// device namespace; its HTTP endpoint answers a plain `200 OK` with
-// an empty data array for *any* PV it doesn't recognize, so it can
-// never reliably distinguish "valid device, no data in this range"
-// from "never heard of this PV" -- `epics`'s `Outcome` therefore
-// carries no information that should ever override ACNET's verdict.
-// (It's kept as a parameter purely so callers don't need special-
-// casing at each of the three call sites below.)
-//
-// Consequently: ACNET reporting `NotFound` is -- on its own -- reason
-// to forward a single, synthetic `StatusReply` item carrying the
-// `not_found` status code (the same in-band shape DPM itself uses
-// for this condition) and then close, exactly as if ACNET's own
-// stream had produced that sentinel and the race had never been
-// involved. This is deliberately *not* an `Err`: every other stage
-// of this pipeline, and the GraphQL schema's `StatusReply` union
-// member, expect "device not found" to arrive as ordinary data, not
-// as a subscription error. Any other combination (including EPICS
-// saying `NotFound` while ACNET says `Empty`) means the device is
-// valid and simply has no data in this range -- and that outcome
-// must *also* be signaled with one final, explicit empty-`data`
-// `DataReply` rather than simply closing the stream outright
-// (`Ready(None)`), for the same reason `ArchiveStream` always
-// forwards its own empty-array sentinel instead of just letting its
-// inner stream run dry: callers downstream (in particular
-// `DataMerge`, keyed per-device by `ref_id` when several devices'
-// races are multiplexed together via `StreamMap` in
-// `accelerator_data`) rely on seeing that sentinel *for this
-// specific device* to flip its `DataChannel` out of buffering mode.
-// A bare `Ready(None)` here, by contrast, only tells the outer
-// `StreamMap` that this one device's entry has closed -- `DataMerge`
-// never observes an item for it at all, so that device's channel
-// stays stuck in `Buffering` until *every other* device's race also
-// finishes (see `DataMerge::poll_next`'s `archived.is_none()`
-// check), silently accumulating that device's live data until the
-// per-device buffer cap is hit and the whole merged subscription is
-// torn down with an overflow error -- for every device, not just the
-// one that was empty.
+// If ACNET settled to `NotFound`, forward a single synthetic
+// `StatusReply` carrying `not_found` and close -- ordinary data, not
+// an `Err` (see the module doc comment). Otherwise the device is
+// valid: emit one final empty-`data` `DataReply` rather than simply
+// closing, matching `ArchiveStream`'s own empty-array sentinel --
+// `DataMerge` (keyed per-device via `StreamMap` in
+// `accelerator_data`) needs to see that sentinel for *this* device to
+// leave its `DataChannel`'s buffering mode; a bare close would
+// instead leave it buffering live data indefinitely until every
+// other device's race also finished.
 fn resolve_race(
     _epics: Outcome, acnet: Outcome, not_found: i16,
 ) -> Poll<Option<DataReplyResult>> {
@@ -634,31 +579,18 @@ mod test {
         assert!(s.next().await.is_none());
     }
 
-    // Regression test (see postmortem / bug report): ACNET's own data
-    // logger is the sole authority on whether an ACNET device exists
-    // at all -- its `-3315` "unknown device" status is explicit and
-    // unambiguous. The EPICS archiver's HTTP endpoint, by contrast,
-    // responds with a plain `200 OK` and an empty data array for
-    // *any* PV it doesn't recognize -- it has no reliable way to
-    // distinguish "valid device, no data in this range" from "never
-    // heard of this PV". That means EPICS's side will almost always
-    // classify as `Empty`, never `NotFound`, regardless of whether
-    // the device is real.
-    //
-    // The previous `resolve_race` required *both* sides to agree on
-    // `NotFound` before reporting "device not found", so ACNET's
-    // authoritative verdict was silently discarded whenever EPICS
-    // merely shrugged with an empty response -- exactly this
-    // scenario. The subscription would then close as a normal,
-    // successful, empty stream: no data, no error, just a quiet
-    // `complete` -- which is precisely the symptom reported.
-    //
-    // ACNET's verdict must be trusted on its own, and forwarded the
-    // same way DPM itself reports it: as an in-band `StatusReply`
-    // item, not a transport-level `Err` (a subsequent fix -- see the
-    // second regression test below -- corrected an initial attempt
-    // that reported it as an `Err`, which GraphQL clients querying
-    // the `StatusReply` union member would never see).
+    // Regression test (postmortem / bug report): EPICS almost always
+    // classifies as `Empty`, never `NotFound`, since its HTTP
+    // endpoint answers `200 OK`/empty for any PV it doesn't
+    // recognize. The previous `resolve_race` required *both* sides to
+    // agree on `NotFound`, so ACNET's authoritative verdict was
+    // silently discarded whenever EPICS merely shrugged with an empty
+    // response -- the subscription closed as a quiet, successful
+    // empty stream instead of reporting "not found". ACNET's verdict
+    // must be trusted alone, forwarded the same way DPM reports it:
+    // an in-band `StatusReply`, not an `Err` (an earlier fix attempt
+    // used `Err`, which the `StatusReply` union member would never
+    // see).
     #[tokio::test]
     async fn test_epics_empty_acnet_not_found_yields_not_found_status_reply() {
         let epics = stream::iter(vec![empty()]);
@@ -848,8 +780,8 @@ mod test {
     use tokio_util::sync::CancellationToken;
 
     // NOTE: `super` inside this `test` module refers to the
-    // `archiverace` module itself, so `super::super` reaches the
-    // parent `datastream` module where `merge`/`end_stream_at`/
+    // `archive_race` module itself, so `super::super` reaches the
+    // parent `data_stream` module where `merge`/`end_stream_at`/
     // `with_shutdown` are re-exported.
 
     #[tokio::test]
@@ -921,33 +853,22 @@ mod test {
 
     // -----------------------------------------------------------------------
     // Regression test (code-review finding): a successful-but-empty
-    // race used to close with a bare `Ready(None)` instead of
-    // emitting the same empty-`data` sentinel every other
-    // empty/closed archive source in this pipeline emits (see
-    // `ArchiveStream`). That's harmless when exactly one device is
-    // being streamed, but fatal once several devices' races are
-    // multiplexed together via `StreamMap` -- exactly how
-    // `accelerator_data` wires a multi-device `accelerator_data`
-    // query together (see `acsys.rs`'s `s_archived` construction).
-    // `StreamMap` simply drops the entry for whichever device closed
-    // without ever producing an item, so `DataMerge` never sees *any*
-    // archive item for that device's `ref_id` and its `DataChannel`
-    // is left in `Buffering` forever -- it can only be unstuck once
-    // *every other* device's archive race has also finished (see
-    // `DataMerge::poll_next`'s `this.archived.is_none()` check).
-    // Meanwhile that device's live data keeps silently accumulating,
-    // unbounded, in its per-device buffer -- eventually overflowing
-    // it and tearing down the *entire* merged subscription (every
-    // device, not just the empty one) with an `Err`.
+    // race used to close with a bare `Ready(None)` instead of the
+    // empty-`data` sentinel every other archive source emits (see
+    // `ArchiveStream`). Harmless for a single device, but fatal once
+    // several devices' races are multiplexed via `StreamMap` (as
+    // `accelerator_data` does): `StreamMap` just drops the closed
+    // entry, so `DataMerge` never sees a sentinel for that `ref_id`
+    // and its `DataChannel` stays `Buffering` until every other
+    // device's race also finishes -- silently accumulating live data
+    // until the buffer overflows and tears down the whole merged
+    // subscription.
     //
-    // This test reproduces the scenario directly: two devices share
-    // one multiplexed archive stream (`StreamMap`), wired together
-    // exactly like `accelerator_data` does. Device 0's race resolves
-    // to "empty" on the very first poll; device 1's race never
-    // resolves at all (standing in for a device whose archive query
-    // is still in flight). Device 0's live data must still be
-    // delivered promptly -- it must not be starved waiting on device
-    // 1's unrelated, still-pending archive race.
+    // This test reproduces it directly: two devices share one
+    // `StreamMap`. Device 0's race resolves "empty" immediately;
+    // device 1's race never resolves (an archive query still in
+    // flight). Device 0's live data must still arrive promptly,
+    // without waiting on device 1.
     #[tokio::test]
     async fn test_empty_race_in_multi_device_streammap_does_not_starve_sibling_live_data()
      {
@@ -1037,21 +958,16 @@ mod test {
     }
 
     // -----------------------------------------------------------------------
-    // Regression test for a real bug: `archived_data_race` originally
-    // used `tokio::join!` to `.await` both archivers' *connection*
-    // futures before constructing the race at all. Since `join!`
-    // doesn't resolve until *both* futures finish, a slow-to-connect
-    // EPICS archiver delayed the whole subscription even when ACNET's
-    // connection -- and its data -- was ready almost immediately.
-    //
-    // The fix wraps each side's connect future in
-    // `datastream::lazy_connect` so `race_archives` can start polling
-    // both sides' connect-then-stream pipeline on every wake-up,
-    // rather than requiring either connect to finish up front. This
-    // test proves the fix: EPICS's connect future never resolves at
-    // all (simulating an unreachable archiver still mid-timeout), yet
-    // ACNET's immediately-ready data still wins the race well within
-    // a tight, bounded timeout.
+    // Regression test: `archived_data_race` originally `.await`ed
+    // both archivers' connect futures with `tokio::join!` before
+    // constructing the race, so a slow-to-connect EPICS archiver
+    // delayed the whole subscription even when ACNET was ready
+    // instantly. The fix wraps each connect future in
+    // `data_stream::lazy_connect` so `race_archives` polls both
+    // sides' connect-then-stream pipeline on every wake-up instead of
+    // requiring either to finish up front. This test proves it:
+    // EPICS's connect future never resolves, yet ACNET still wins
+    // well within a tight, bounded timeout.
 
     use super::super::lazy_connect;
 

@@ -21,23 +21,22 @@ pub use lazy_stream::lazy_connect;
 pub use reconnect_live::reconnect_live;
 pub use shutdown::{race_shutdown, with_shutdown};
 
-// The item type carried by every stage of the accelerator-data pipeline.
+// The item type carried by every stage of the accelerator-data
+// pipeline.
 //
-// A transport-level failure from any upstream source (a gRPC `Status`
-// returned mid-stream, an HTTP/IO error while reading the EPICS
-// archiver's chunked response, a malformed payload, etc.) is represented
-// as `Err` and is forwarded, unmodified, to the GraphQL client as a
-// terminal item. No stage of this pipeline is permitted to swallow an
-// `Err`, to fabricate an in-band "fake" data value in its place, or to
-// keep polling an inner stream after that stream has produced one --
-// doing so would leak the (already-closed) upstream resource and hide
-// the failure from the client.
+// A transport-level failure from any upstream source (a gRPC
+// `Status` returned mid-stream, an HTTP/IO error reading the EPICS
+// archiver's chunked response, a malformed payload, etc.) is
+// represented as `Err` and forwarded, unmodified, to the GraphQL
+// client as a terminal item. No stage of this pipeline may swallow
+// an `Err`, fabricate an in-band "fake" data value in its place, or
+// keep polling an inner stream after it has produced one -- doing so
+// would leak the (already-closed) upstream resource and hide the
+// failure from the client.
 //
-// The one deliberate exception is the live-data leg itself: before an
-// upstream failure there becomes an `Err` that reaches this shared
-// item type, `reconnect_live` is given one chance to transparently
-// reconnect (after a short delay) and keep the data flowing. Once an
-// `Err` has been produced by that stage (or any other), the "exactly
-// one terminal item, no further polling" contract described above
+// The one exception is the live-data leg: `reconnect_live` is given
+// one chance to transparently reconnect (after a short delay) before
+// an upstream failure there becomes a client-visible `Err`. Once an
+// `Err` is produced, the "exactly one terminal item" contract above
 // applies as usual.
 pub(crate) type DataReplyResult = Result<global::DataReply, Error>;

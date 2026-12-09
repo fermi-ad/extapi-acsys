@@ -1,35 +1,24 @@
-// Wraps the live-data leg of the accelerator-data pipeline so that a
-// single transport interruption (the DPM gRPC stream erroring out,
-// e.g. because the service was restarted) doesn't immediately become
-// a terminal failure for the whole subscription.
+// Wraps the live-data leg of the accelerator-data pipeline so a
+// single transport interruption (e.g. the DPM gRPC service being
+// restarted) doesn't immediately become a terminal failure for the
+// whole subscription -- without it, every hiccup tears down the
+// subscription and forces the client to retry the whole request
+// (re-fetching all archived data too, if `startTime` was in the
+// past).
 //
-// Without this wrapper, any hiccup in the live-data gRPC stream
-// propagates straight through `DataMerge` as an `Err`, which tears
-// down the entire `acceleratorData` subscription. The GraphQL client
-// then has no choice but to retry the whole request from scratch --
-// which, if `startTime` was in the past, means re-fetching and
-// re-streaming all the archived data again just to get back to where
-// it already was.
+// `ReconnectLive` gives the live leg one "retry token": on an `Err`
+// it waits a short, fixed delay and calls a caller-supplied
+// `reconnect` closure to re-establish the stream. The token is
+// restored only once the reconnected stream delivers a real data item
+// (not merely because `reconnect` returned `Ok`), so a flapping
+// service can't trigger an unbounded reconnect loop. If the reconnect
+// fails, or no retry token is available, exactly one terminal `Err`
+// is yielded (combining the original and reconnect-failure reasons,
+// when both are known) and the stream closes for good.
 //
-// `ReconnectLive` instead gives the live leg one "retry token": on an
-// `Err` it waits a short, fixed delay (to give the restarting service
-// a moment to come back) and then calls a caller-supplied async
-// `reconnect` closure to re-establish the stream. If that succeeds,
-// data keeps flowing to the client as if nothing happened. The retry
-// token is restored only once the reconnected stream actually
-// delivers a real data item -- not merely because the reconnect call
-// itself returned `Ok` -- so a service that is flapping (accepting
-// the connection but failing again immediately) can't trigger an
-// unbounded reconnect loop. If the reconnect attempt fails, or a
-// retry token isn't available, exactly one terminal `Err` is yielded
-// -- combining the original disconnect reason with the reconnect
-// failure, when both are known -- and the stream then closes for
-// good, exactly like every other stage of this pipeline.
-//
-// A stream that ends cleanly (`Ready(None)`) is *not* treated as a
-// disconnect: like every other combinator in this pipeline, a normal
-// close is forwarded as-is and the wrapped stream closes too. Only a
-// transport-level `Err` triggers the retry machinery.
+// A clean close (`Ready(None)`) is *not* a disconnect -- it's
+// forwarded as-is like every other combinator in this pipeline. Only
+// a transport-level `Err` triggers the retry machinery.
 
 use super::DataReplyResult;
 use async_graphql::Error;
@@ -453,8 +442,8 @@ mod test {
     use tokio_util::sync::CancellationToken;
 
     // NOTE: `super` inside this `test` module refers to the
-    // `reconnectlive` module itself, so `super::super` reaches the
-    // parent `datastream` module where `merge`/`end_stream_at`/
+    // `reconnect_live` module itself, so `super::super` reaches the
+    // parent `data_stream` module where `merge`/`end_stream_at`/
     // `with_shutdown` are re-exported.
 
     // A successful reconnect never surfaces as an `Err` anywhere in

@@ -125,26 +125,19 @@ fn xlat_reply(e: Result<daq::ReadingReply, Status>) -> DataReplyResult {
 }
 
 // Drops every `DataInfo` in a live-data reply whose timestamp
-// predates `start_time`, used by `connect_live` to suppress
-// duplicates when the live leg's start is ahead of "now" (see
-// `live_data`'s doc comment for when that happens). If every point
-// is trimmed away, the whole item is dropped (`None`) rather than
-// forwarded as an empty reply.
+// predates `start_time` (used by `connect_live` to suppress
+// duplicates when the live leg's start is ahead of "now" -- see
+// `live_data`). If every point is trimmed away, the whole item is
+// dropped (`None`) instead of being forwarded as an empty reply.
 //
-// A `StatusReply` point -- DPM's in-band "device not found"/PEND
-// notification carried in the `oneof`'s `Status` variant (see
-// `reading_to_reply`) -- is stamped with a synthetic `now()`
-// timestamp, not a real data timestamp. When the live leg's
-// `start_time` is in the future (an explicit future `start_time`, or
-// `validate_timestamp: true`), that synthetic stamp would otherwise
-// always be "stale" relative to it. Since DPM never sends another
-// reply for that index once a status has been returned, silently
-// trimming it away would leave the stream simply closing -- the
-// client would see the subscription end with no error instead of
-// the status DPM so carefully sent. `StatusReply` items are
-// therefore always kept, regardless of their synthetic timestamp,
-// mirroring the exemption `DataMerge::filter_and_update_latest`
-// already applies one stage downstream.
+// `StatusReply` points are always kept regardless of their
+// timestamp: they carry a synthetic `now()` stamp (see
+// `reading_to_reply`) rather than a real data timestamp, so a future
+// `start_time` would otherwise always trim them away -- and since
+// DPM never sends a second reply for an index once it has returned a
+// status, that would silently turn a reported error into a quiet
+// stream close. This mirrors the same exemption
+// `DataMerge::filter_and_update_latest` applies one stage downstream.
 fn trim_stale_live_data(
     reply: DataReplyResult, start_time: f64,
 ) -> Option<DataReplyResult> {
@@ -474,33 +467,26 @@ fn add_event(
         (Some(d), Some(e)) => format!("e,{:X},e,{}", e, (d + 500) / 1_000),
     };
 
-    // If we're using the faked sources, we still need to reserve the
-    // slot in the array of devices. So we insert a DRF string that
-    // uses the "never" event.
-
     move |device| format!("{device}@{}", event)
 }
 
-// These type aliases are used for the public Subscription API.
-// The streams use Either combinators internally to avoid heap allocations,
-// but these are boxed at the public API boundary since async_graphql
-// requires concrete trait object types.
+// These type aliases are used for the public Subscription API. The
+// streams use `Either` combinators internally to avoid heap
+// allocations, but are boxed at this public boundary since
+// async_graphql requires concrete trait object types.
 //
 // Every item is a `Result`: a transport-level failure anywhere in the
-// underlying gRPC/HTTP pipeline surfaces as an `Err` item here, which
-// async_graphql turns into a real GraphQL error for the subscribed
-// client. The stream is expected to close (return `None`) on the very
-// next poll after yielding an `Err` -- see the `datastream` submodules
-// for the combinators that guarantee this.
-//
-// The one exception is the live-data leg of `accelerator_data`: a
-// transport interruption there (e.g. the DPM gRPC service being
-// restarted) is first given one chance to transparently reconnect
-// (see `datastream::reconnect_live`, wired up in `live_data`) before
-// it becomes a client-visible `Err`. This avoids forcing the GraphQL
-// client to retry the whole subscription -- and, for a request whose
-// `startTime` was in the past, re-fetching all the archived data --
-// just because the live stream hiccuped.
+// underlying gRPC/HTTP pipeline surfaces as an `Err`, which
+// async_graphql turns into a real GraphQL error for the client. The
+// stream is expected to close on the very next poll after yielding an
+// `Err` -- see the `data_stream` submodules for the combinators that
+// guarantee this. The one exception is the live-data leg of
+// `accelerator_data`: a transport interruption there is first given
+// one chance to transparently reconnect (`data_stream::reconnect_live`,
+// wired up in `live_data`) before it becomes a client-visible `Err`,
+// so a hiccup in the live stream doesn't force the client to retry the
+// whole subscription (and re-fetch all archived data, if `startTime`
+// was in the past).
 type DataStream = Pin<Box<dyn Stream<Item = DataReplyResult> + Send>>;
 type PlotReplyResult = Result<types::PlotReplyData, Error>;
 type PlotStream = Pin<Box<dyn Stream<Item = PlotReplyResult> + Send>>;
@@ -630,28 +616,21 @@ fn transform_event(event: ArchiverEvent) -> global::DataReply {
     }
 }
 
-// Classifies a non-2xx HTTP status returned by the EPICS archiver
-// into either a transport-level failure or the in-band "device not
-// found" sentinel `epics_archived_data` synthesizes for `race_
-// archives` (see that module's doc comment). EPICS's own archiver
-// API answers a plain `200 OK` with an empty data array for any PV
-// it genuinely doesn't recognize, so a non-2xx response here is
-// never "no such PV" -- it means something is wrong with the
-// request or connection itself.
+// Classifies a non-2xx HTTP status from the EPICS archiver as a
+// transport-level failure rather than the in-band "device not found"
+// sentinel `epics_archived_data` otherwise synthesizes for
+// `race_archives`. EPICS answers a plain `200 OK` with an empty data
+// array for any PV it doesn't recognize, so a non-2xx response here
+// is never "no such PV" -- it's a genuine problem with the request or
+// connection.
 //
-// Two cases are especially important to keep out of the "not found"
-// sentinel: server errors (5xx) and authentication/authorization
-// failures (401 Unauthorized, 403 Forbidden). Folding either into
-// "not found" would let a transient EPICS outage, or a misconfigured
-// credential, silently masquerade as "this device has no data" --
-// and since `resolve_race` lets ACNET's own verdict override EPICS's
-// `NotFound`/`Empty` outcome unconditionally, a merely-empty ACNET
-// archive would then let the whole race complete successfully with
-// the client never learning that EPICS itself was broken. Reporting
-// these as a transport-level `Err` instead routes them through the
-// race's existing error-holding logic (its `EpicsErrored` state),
-// which surfaces them whenever ACNET can't settle the question on
-// its own.
+// Server errors (5xx) and auth failures (401/403) are singled out
+// because folding them into "not found" would let a transient EPICS
+// outage, or a bad credential, masquerade as "no data" -- and since
+// `resolve_race` lets ACNET's verdict override an empty EPICS result,
+// the client would never learn EPICS itself was broken. Reporting
+// them as `Err` instead routes them through the race's error-holding
+// `EpicsErrored` state.
 fn is_epics_transport_failure(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || matches!(status.as_u16(), 401 | 403)
 }
@@ -721,7 +700,7 @@ impl ACSysSubscriptions {
     //
     // The returned stream transparently survives a single
     // interruption of the underlying gRPC connection (see
-    // `datastream::reconnect_live`): on disconnect it waits
+    // `data_stream::reconnect_live`): on disconnect it waits
     // `LIVE_RECONNECT_DELAY` and re-issues the DPM request via
     // `connect_live`. If that reconnect succeeds, the client never
     // sees an error and the retry allowance is restored for the next
@@ -1099,25 +1078,23 @@ impl ACSysSubscriptions {
 
     // Races the EPICS archiver and the ACNET logger for the same
     // device and time range, returning whichever answers first with
-    // real data (see `datastream::race_archives` for the exact
+    // real data (see `data_stream::race_archives` for the exact
     // not-found/empty/error semantics this combines).
     //
-    // Both connection attempts are wrapped in `datastream::
+    // Both connection attempts are wrapped in `data_stream::
     // lazy_connect` instead of being `.await`ed up front: a
-    // `tokio::join!` (the previous approach) doesn't resolve until
-    // *both* futures finish, so a slow/down EPICS archiver (which has
-    // its own multi-second connect timeout) would still block the
-    // whole subscription even though the ACNET logger's connection --
-    // and its data -- is ready almost instantly. Deferring each
-    // connect until `race_archives` itself polls it lets the two
-    // connection attempts genuinely race, so the already-fast ACNET
-    // side can win immediately instead of waiting on EPICS.
+    // `tokio::join!` doesn't resolve until *both* futures finish, so a
+    // slow/down EPICS archiver (which has its own multi-second connect
+    // timeout) would block the whole subscription even though ACNET's
+    // connection -- and its data -- is ready almost instantly.
+    // Deferring each connect until `race_archives` itself polls it
+    // lets the two attempts genuinely race.
     //
     // This is also why `epics_archived_data`/`archived_data` take
     // their arguments by value rather than borrowing from `ctxt`: the
     // deferred connect future must be `'static` to be stored inside
-    // `lazy_connect`, exactly the same requirement `live_data`/
-    // `connect_live` already have for the reconnect closure.
+    // `lazy_connect`, the same requirement `live_data`/`connect_live`
+    // already have for the reconnect closure.
 
     async fn archived_data_race(
         ctxt: &Context<'_>, device: &str, start_time: f64, end_time: f64,
@@ -1719,7 +1696,7 @@ live data."]
         // the race resolves to either a "device not found" error
         // (both archivers say so) or a normal empty result (at least
         // one archiver says the device just has no data in this
-        // range). See `datastream::race_archives` for the full
+        // range). See `data_stream::race_archives` for the full
         // semantics.
 
         let s_archived = if let Some(st) = archived_start {
