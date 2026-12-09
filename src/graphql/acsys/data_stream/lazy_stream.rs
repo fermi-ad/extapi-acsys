@@ -130,6 +130,7 @@ where
 
 #[cfg(test)]
 mod test {
+    use super::super::lazy_stream;
     use super::lazy_connect;
     use crate::graphql::types as global;
     use futures::stream::{self, StreamExt};

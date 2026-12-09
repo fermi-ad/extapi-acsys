@@ -230,6 +230,7 @@ where
 
 #[cfg(test)]
 mod test {
+    use super::super::reconnect_live as reconnect_live_mod;
     use super::{Error, reconnect_live};
     use crate::graphql::types as global;
     use futures::stream::{self, StreamExt};
@@ -360,7 +361,7 @@ mod test {
         let mut s = reconnect_live(first, SHORT_DELAY, move || async move {
             Err::<
                 stream::Iter<
-                    std::vec::IntoIter<reconnect_live::DataReplyResult>,
+                    std::vec::IntoIter<reconnect_live_mod::DataReplyResult>,
                 >,
                 _,
             >(Error::new("reconnect refused"))
@@ -516,7 +517,7 @@ mod test {
             reconnect_live(live_first, SHORT_DELAY, move || async move {
                 Err::<
                     stream::Iter<
-                        std::vec::IntoIter<reconnect_live::DataReplyResult>,
+                        std::vec::IntoIter<reconnect_live_mod::DataReplyResult>,
                     >,
                     _,
                 >(Error::new("reconnect refused"))

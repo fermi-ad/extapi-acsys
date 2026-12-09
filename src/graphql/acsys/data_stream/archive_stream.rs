@@ -91,6 +91,7 @@ where
 
 #[cfg(test)]
 mod test {
+    use super::super::archive_stream;
     use super::global;
     use futures::stream::{self, StreamExt};
 

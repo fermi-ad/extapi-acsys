@@ -386,6 +386,7 @@ where
 
 #[cfg(test)]
 mod test {
+    use super::super::archive_race;
     use super::{Error, global, race_archives};
     use futures::{
         poll,
