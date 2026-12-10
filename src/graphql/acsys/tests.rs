@@ -1179,3 +1179,86 @@ fn test_is_epics_transport_failure_not_found_style_codes_are_not_failures() {
 fn test_is_epics_transport_failure_success_is_not_a_failure() {
     assert!(!is_epics_transport_failure(reqwest::StatusCode::OK));
 }
+
+// -----------------------------------------------------------------------
+// seek_to_data_array
+
+// Runs `seek_to_data_array` over `body`, served `cap` bytes at a time,
+// and returns the outcome plus the byte that follows the opening `[`
+// of the data array. It runs on its own thread because the original
+// bug was a busy loop that never yields: a `tokio::time::timeout`
+// can't interrupt that, but a channel timeout can fail the test
+// instead of hanging the whole suite.
+fn seek_in_chunks(
+    body: &[u8], cap: usize,
+) -> (std::io::Result<()>, Option<u8>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let body = body.to_vec();
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = rt.block_on(async {
+            let mut r =
+                BufReader::with_capacity(cap, std::io::Cursor::new(body));
+            let res = ACSysSubscriptions::seek_to_data_array(&mut r).await;
+            let next = if res.is_ok() {
+                r.read_u8().await.ok()
+            } else {
+                None
+            };
+
+            (res, next)
+        });
+
+        let _ = tx.send(result);
+    });
+
+    rx.recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("seek_to_data_array hung (cap = {cap})"))
+}
+
+// The key may straddle any chunk boundary, however small the chunks.
+#[test]
+fn test_seek_to_data_array_key_split_across_chunks() {
+    for cap in 1..=40 {
+        let (res, next) =
+            seek_in_chunks(br#"{"meta":{"pv":"x"},"data":[{"secs":1}]}"#, cap);
+
+        res.unwrap_or_else(|e| panic!("cap {cap}: {e}"));
+        assert_eq!(next, Some(b'{'), "cap {cap}");
+    }
+}
+
+// A body without the key (including one shorter than the key, such
+// as `[]`) used to spin forever instead of reporting the missing key.
+#[test]
+fn test_seek_to_data_array_without_key_reports_eof() {
+    let bodies: [&[u8]; 4] = [b"[]", b"", b"{}", br#"{"dat":[1]}"#];
+
+    for body in bodies {
+        for cap in 1..=8 {
+            let (res, _) = seek_in_chunks(body, cap);
+
+            assert_eq!(
+                res.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "body {:?}, cap {cap}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+}
+
+// A failed partial match must restart correctly: here the first `"`
+// of the real key directly follows a failed attempt (`""data"`).
+#[test]
+fn test_seek_to_data_array_restarts_partial_match() {
+    for cap in 1..=8 {
+        let (res, next) = seek_in_chunks(br#"{"x":""data":[7]}"#, cap);
+
+        res.unwrap_or_else(|e| panic!("cap {cap}: {e}"));
+        assert_eq!(next, Some(b'7'), "cap {cap}");
+    }
+}

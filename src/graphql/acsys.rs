@@ -756,7 +756,19 @@ impl ACSysSubscriptions {
     ) -> std::io::Result<()> {
         const KEY: &[u8] = b"\"data\"";
 
-        // First find the key.
+        // First find the key. The match is tracked as a running count
+        // of key bytes seen so far, so a key split across any number
+        // of chunks is found without buffering or re-reading anything.
+        // (Every chunk must be consumed in full: `fill_buf` only reads
+        // from the source when the buffer is empty, so leaving bytes
+        // behind to "overlap" the next chunk just re-presents the same
+        // bytes forever.)
+        //
+        // On a mismatch the count never needs to fall back further
+        // than one byte: `"` is the only byte that is both the key's
+        // first byte and a possible last byte of a partial match.
+
+        let mut matched = 0;
 
         loop {
             let buf = r.fill_buf().await?;
@@ -765,14 +777,20 @@ impl ACSysSubscriptions {
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
 
-            if let Some(pos) = buf.windows(KEY.len()).position(|w| w == KEY) {
-                r.consume(pos + KEY.len());
+            let found = buf.iter().position(|&b| {
+                matched = if b == KEY[matched] {
+                    matched + 1
+                } else {
+                    usize::from(b == KEY[0])
+                };
+                matched == KEY.len()
+            });
+            let used = found.map_or(buf.len(), |i| i + 1);
+
+            r.consume(used);
+            if found.is_some() {
                 break;
             }
-
-            let len = buf.len();
-
-            r.consume(len.saturating_sub(KEY.len()));
         }
 
         // Now find the next '[' character.
