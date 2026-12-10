@@ -1191,7 +1191,7 @@ fn test_is_epics_transport_failure_success_is_not_a_failure() {
 // instead of hanging the whole suite.
 fn seek_in_chunks(
     body: &[u8], cap: usize,
-) -> (std::io::Result<()>, Option<u8>) {
+) -> (std::io::Result<bool>, Option<u8>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let body = body.to_vec();
 
@@ -1226,28 +1226,49 @@ fn test_seek_to_data_array_key_split_across_chunks() {
         let (res, next) =
             seek_in_chunks(br#"{"meta":{"pv":"x"},"data":[{"secs":1}]}"#, cap);
 
-        res.unwrap_or_else(|e| panic!("cap {cap}: {e}"));
+        assert!(
+            res.unwrap_or_else(|e| panic!("cap {cap}: {e}")),
+            "cap {cap}: key not found"
+        );
         assert_eq!(next, Some(b'{'), "cap {cap}");
     }
 }
 
-// A body without the key (including one shorter than the key, such
-// as `[]`) used to spin forever instead of reporting the missing key.
+// A body that ends cleanly without the key (including one shorter
+// than the key, such as `[]`) used to spin forever. It must report
+// "no data array" -- `Ok(false)` -- not an error: see H2.
 #[test]
-fn test_seek_to_data_array_without_key_reports_eof() {
+fn test_seek_to_data_array_without_key_reports_no_array() {
     let bodies: [&[u8]; 4] = [b"[]", b"", b"{}", br#"{"dat":[1]}"#];
 
     for body in bodies {
         for cap in 1..=8 {
             let (res, _) = seek_in_chunks(body, cap);
 
-            assert_eq!(
-                res.unwrap_err().kind(),
-                std::io::ErrorKind::UnexpectedEof,
+            assert!(
+                !res.unwrap_or_else(|e| panic!(
+                    "body {:?}, cap {cap}: {e}",
+                    String::from_utf8_lossy(body)
+                )),
                 "body {:?}, cap {cap}",
                 String::from_utf8_lossy(body)
             );
         }
+    }
+}
+
+// A body that ends after the key but before the array's `[` is
+// truncated/malformed and must stay an error.
+#[test]
+fn test_seek_to_data_array_eof_after_key_is_an_error() {
+    for cap in 1..=8 {
+        let (res, _) = seek_in_chunks(br#"{"data":"#, cap);
+
+        assert_eq!(
+            res.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "cap {cap}"
+        );
     }
 }
 
@@ -1258,7 +1279,76 @@ fn test_seek_to_data_array_restarts_partial_match() {
     for cap in 1..=8 {
         let (res, next) = seek_in_chunks(br#"{"x":""data":[7]}"#, cap);
 
-        res.unwrap_or_else(|e| panic!("cap {cap}: {e}"));
+        assert!(
+            res.unwrap_or_else(|e| panic!("cap {cap}: {e}")),
+            "cap {cap}: key not found"
+        );
         assert_eq!(next, Some(b'7'), "cap {cap}");
     }
+}
+
+// -----------------------------------------------------------------------
+// H2: an EPICS response with no `"data"` key is an *empty* result
+
+// EPICS answers `200 OK` with a bare `[]` for a PV it doesn't know.
+// That is a normal "no data" outcome, not a transport failure, so the
+// event stream must simply close without yielding anything.
+#[tokio::test]
+async fn test_archiver_events_body_without_data_key_is_empty_not_error() {
+    for body in ["[]", "[ ]\n"] {
+        let items = ACSysSubscriptions::archiver_events(std::io::Cursor::new(
+            body.as_bytes().to_vec(),
+        ))
+        .collect::<Vec<_>>()
+        .await;
+
+        assert!(
+            items.is_empty(),
+            "body {body:?} should yield no items, got {items:?}"
+        );
+    }
+}
+
+// The user-visible symptom: ACNET authoritatively reports "not found"
+// while EPICS answers `[]`. The client must receive ACNET's in-band
+// `StatusReply`, not an "EPICS archiver unavailable" error.
+#[tokio::test]
+async fn test_race_epics_empty_body_acnet_not_found_yields_not_found_status() {
+    let epics = data_stream::group_scalars::<500, _>(
+        ACSysSubscriptions::archiver_events(std::io::Cursor::new(
+            b"[]".to_vec(),
+        )),
+    );
+    let acnet = stream::iter(vec![Ok(global::DataReply {
+        ref_id: 0,
+        data: vec![global::DataInfo {
+            timestamp: 0.0,
+            result: global::DataType::StatusReply(global::StatusReply {
+                status: ACNET_DEVICE_NOT_FOUND_STATUS,
+            }),
+        }],
+    })]);
+    let mut s = data_stream::race_archives::<ACNET_DEVICE_NOT_FOUND_STATUS, _, _>(
+        epics, acnet,
+    );
+
+    let item = s
+        .next()
+        .await
+        .expect("race must produce a result")
+        .expect("an empty EPICS body must not surface as an error");
+
+    assert!(
+        matches!(
+            item.data.as_slice(),
+            [global::DataInfo {
+                result: global::DataType::StatusReply(global::StatusReply {
+                    status: ACNET_DEVICE_NOT_FOUND_STATUS
+                }),
+                ..
+            }]
+        ),
+        "expected ACNET's NOT_FOUND status, got {item:?}"
+    );
+    assert!(s.next().await.is_none());
 }

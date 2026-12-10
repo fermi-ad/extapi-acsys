@@ -19,7 +19,7 @@ r.consume(len.saturating_sub(KEY.len()));
 
 Fix: carry the last `KEY.len() - 1` bytes in a local `Vec`, consume the whole buffer, and search `tail + new bytes`. Alternatively, use a small incremental matcher.
 
-### H2. EPICS "empty body" turns into an `Err`, which then poisons the ACNET result
+### H2. EPICS "empty body" turns into an `Err`, which then poisons the ACNET result — FIXED (the `Err` itself; M4 below is still open)
 After H1 is fixed, a body with no `"data"` key (for example `[]` from an unknown PV) reaches EOF. `seek_to_data_array` returns `UnexpectedEof`, and the `fail(...)` call at [`acsys.rs`](../src/graphql/acsys.rs:982) emits an `Err`.
 
 The module docs ([`archive_race.rs`](../src/graphql/acsys/data_stream/archive_race.rs:163)) say a 2xx response with zero points is a valid "Empty" outcome. The race then does this:

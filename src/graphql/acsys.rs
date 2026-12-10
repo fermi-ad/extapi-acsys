@@ -749,11 +749,20 @@ impl ACSysSubscriptions {
     // Reads a chunked HTTP response until it finds the "data" key.
     // Once that's found, it advances the stream up to, and including,
     // the first '[' so that it's pointing to the first object in the
-    // array.
+    // array, and returns `Ok(true)`.
+    //
+    // If the body ends cleanly without ever containing the key,
+    // returns `Ok(false)`: EPICS answers a PV it doesn't recognize
+    // with a bare `[]`, which is a complete, successful "no data"
+    // response rather than a failure. (A truncated or broken
+    // transfer isn't mistaken for this: the underlying reader reports
+    // that as an I/O error, not a clean EOF.) A body that ends
+    // *after* the key but before the array's `[` is genuinely
+    // malformed and remains an `UnexpectedEof` error.
 
     async fn seek_to_data_array<R: tokio::io::AsyncBufRead + Unpin>(
         r: &mut R,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<bool> {
         const KEY: &[u8] = b"\"data\"";
 
         // First find the key. The match is tracked as a running count
@@ -774,7 +783,7 @@ impl ACSysSubscriptions {
             let buf = r.fill_buf().await?;
 
             if buf.is_empty() {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
+                return Ok(false);
             }
 
             let found = buf.iter().position(|&b| {
@@ -801,7 +810,7 @@ impl ACSysSubscriptions {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     async fn extract_next_object<R: tokio::io::AsyncBufRead + Unpin>(
@@ -848,6 +857,95 @@ impl ACSysSubscriptions {
 
             r.consume(len);
         }
+    }
+
+    // Turns the body of an EPICS archiver `getData.json` response into
+    // a stream of one `DataReply` per archived event. Split out of
+    // `epics_archived_data` so the parsing can be exercised against an
+    // in-memory reader instead of a live HTTP connection.
+
+    fn archiver_events<R>(
+        reader: R,
+    ) -> stream::BoxStream<'static, DataReplyResult>
+    where
+        R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
+    {
+        // Builds the terminal `(Err, next_state)` pair returned by the
+        // `unfold` closure below: logs `msg` and marks the unfold
+        // state as both past the seek phase and permanently errored,
+        // so the very next poll short-circuits to `None` without
+        // touching the (already broken) reader. This is shared by all
+        // three failure sites (seek I/O, object-extraction I/O, and
+        // JSON deserialization) to avoid repeating the log-and-wrap
+        // boilerplate three times.
+        fn fail<R>(
+            r: R, msg: String,
+        ) -> Option<(DataReplyResult, (R, bool, bool))> {
+            warn!("{msg}");
+            Some((Err(Error::new(msg)), (r, true, true)))
+        }
+
+        // Unfold state: the reader, whether the initial seek has
+        // completed, and whether a terminal error has already been
+        // emitted. Once `errored` is set, the very next poll returns
+        // `None` immediately without touching the (already broken)
+        // reader -- this gives every caller exactly one extra poll to
+        // observe the stream's closure after the `Err` item, matching
+        // the contract used by the other stages of this pipeline
+        // (`ArchiveStream`, `GroupScalars`, `EndOnDate`).
+        stream::unfold(
+            (reader, false, false),
+            |(mut r, ready, errored)| async move {
+                if errored {
+                    return None;
+                }
+
+                // SEEK PHASE: Only runs once
+
+                if !ready {
+                    match Self::seek_to_data_array(&mut r).await {
+                        Ok(true) => {}
+                        // A complete body with no data array: a
+                        // normal "no data" close, not an error.
+                        Ok(false) => return None,
+                        Err(e) => {
+                            return fail(
+                                r,
+                                format!("failed to read archiver response: {e}"),
+                            );
+                        }
+                    }
+                }
+
+                // PARSE PHASE: Extract one object from the array
+
+                match Self::extract_next_object(&mut r).await {
+                    Ok(Some(bytes)) => {
+                        match serde_json::from_slice::<ArchiverEvent>(&bytes) {
+                            Ok(item) => Some((
+                                Ok(transform_event(item)),
+                                (r, true, false),
+                            )),
+                            Err(e) => fail(
+                                r,
+                                format!(
+                                    "failed to deserialize archiver data: {e}, offending bytes: {}",
+                                    String::from_utf8_lossy(&bytes)
+                                ),
+                            ),
+                        }
+                    }
+                    // End of the data array: a normal, successful
+                    // close -- not an error.
+                    Ok(None) => None,
+                    Err(e) => fail(
+                        r,
+                        format!("failed to read archiver response: {e}"),
+                    ),
+                }
+            },
+        )
+        .boxed()
     }
 
     #[instrument(
@@ -962,78 +1060,9 @@ impl ACSysSubscriptions {
 
         let reader = BufReader::new(StreamReader::new(byte_stream));
 
-        // Builds the terminal `(Err, next_state)` pair returned by the
-        // `unfold` closure below: logs `msg` and marks the unfold
-        // state as both past the seek phase and permanently errored,
-        // so the very next poll short-circuits to `None` without
-        // touching the (already broken) reader. This is shared by all
-        // three failure sites (seek I/O, object-extraction I/O, and
-        // JSON deserialization) to avoid repeating the log-and-wrap
-        // boilerplate three times.
-        fn fail<R>(
-            r: R, msg: String,
-        ) -> Option<(DataReplyResult, (R, bool, bool))> {
-            warn!("{msg}");
-            Some((Err(Error::new(msg)), (r, true, true)))
-        }
-
-        // Unfold state: the reader, whether the initial seek has
-        // completed, and whether a terminal error has already been
-        // emitted. Once `errored` is set, the very next poll returns
-        // `None` immediately without touching the (already broken)
-        // reader -- this gives every caller exactly one extra poll to
-        // observe the stream's closure after the `Err` item, matching
-        // the contract used by the other stages of this pipeline
-        // (`ArchiveStream`, `GroupScalars`, `EndOnDate`).
-        let strm = stream::unfold(
-            (reader, false, false),
-            |(mut r, ready, errored)| async move {
-                if errored {
-                    return None;
-                }
-
-                // SEEK PHASE: Only runs once
-
-                if !ready
-                    && let Err(e) = Self::seek_to_data_array(&mut r).await
-                {
-                    return fail(
-                        r,
-                        format!("failed to read archiver response: {e}"),
-                    );
-                }
-
-                // PARSE PHASE: Extract one object from the array
-
-                match Self::extract_next_object(&mut r).await {
-                    Ok(Some(bytes)) => {
-                        match serde_json::from_slice::<ArchiverEvent>(&bytes) {
-                            Ok(item) => Some((
-                                Ok(transform_event(item)),
-                                (r, true, false),
-                            )),
-                            Err(e) => fail(
-                                r,
-                                format!(
-                                    "failed to deserialize archiver data: {e}, offending bytes: {}",
-                                    String::from_utf8_lossy(&bytes)
-                                ),
-                            ),
-                        }
-                    }
-                    // End of the data array: a normal, successful
-                    // close -- not an error.
-                    Ok(None) => None,
-                    Err(e) => fail(
-                        r,
-                        format!("failed to read archiver response: {e}"),
-                    ),
-                }
-            },
-        )
-        .boxed();
-
-        Ok(Either::Right(data_stream::group_scalars::<500, _>(strm)))
+        Ok(Either::Right(data_stream::group_scalars::<500, _>(
+            Self::archiver_events(reader),
+        )))
     }
 
     // Returns a stream containing archived data for a device from
