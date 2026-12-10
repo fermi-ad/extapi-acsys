@@ -107,6 +107,32 @@ where
 
                         continue;
                     } else {
+                        // A fatal (negative) `StatusReply` is that
+                        // device's last word -- DPM sends nothing more
+                        // for it (see `DataMerge::
+                        // filter_and_update_latest`, which also stops
+                        // at one) -- so it's finished, just as if it
+                        // had run past `end_date`. Without this, a
+                        // device that failed never leaves `remaining`
+                        // and `end_date` can't close the stream while
+                        // a live leg is attached. A warning
+                        // (positive) status is not terminal: real
+                        // data may follow it.
+                        //
+                        // The item itself is still forwarded; `done`
+                        // makes the following poll close the stream.
+
+                        if v.data.iter().any(|info| {
+                            matches!(
+                                info.result,
+                                global::DataType::StatusReply(
+                                    global::StatusReply { status }
+                                ) if status < 0
+                            )
+                        }) {
+                            self.remaining.remove(&v.ref_id);
+                            self.done = self.remaining.is_empty();
+                        }
                         break Poll::Ready(Some(Ok(v)));
                     }
                 }
@@ -589,5 +615,88 @@ mod test {
 
         let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![status_info(-3312)]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression tests for H3: a device that reports a fatal
+    // `StatusReply` is finished -- DPM never sends it anything else --
+    // so it must be removed from `remaining`. Otherwise `endTime` can
+    // never close the stream while a live leg (which, unlike
+    // `stream::iter`, doesn't close by itself) is still attached.
+    //
+    // `source` below is `input` followed by a stream that never
+    // yields or closes, standing in for an open live-data leg.
+
+    use futures::stream::{self, Stream, StreamExt};
+    use std::time::Duration;
+
+    const SHORT: Duration = Duration::from_millis(200);
+
+    fn then_open(
+        input: Vec<super::DataReplyResult>,
+    ) -> impl Stream<Item = super::DataReplyResult> + Send + Unpin + 'static
+    {
+        stream::iter(input).chain(stream::pending())
+    }
+
+    // The only device reports a fatal status: it's forwarded, then the
+    // stream must close rather than wait for the (open) source.
+    #[tokio::test]
+    async fn test_fatal_status_from_only_device_closes_stream() {
+        let mut s = super::end_stream_at(
+            then_open(vec![ok(0, vec![status_info(-3312)])]),
+            1,
+            Some(100.0),
+        );
+
+        let r = s.next().await.unwrap().unwrap();
+        assert_eq!(r.data, vec![status_info(-3312)]);
+
+        let next = tokio::time::timeout(SHORT, s.next())
+            .await
+            .expect("stream stayed open after every device was finished");
+        assert!(next.is_none());
+    }
+
+    // One device reports a fatal status, the other runs past
+    // `end_date`: both are finished, so the stream must close.
+    #[tokio::test]
+    async fn test_fatal_status_device_counts_as_finished() {
+        let mut s = super::end_stream_at(
+            then_open(vec![
+                ok(0, vec![status_info(-3312)]),
+                ok(1, vec![data_info(50.0)]),
+                // Past `end_date`: device 1 is finished.
+                ok(1, vec![data_info(200.0)]),
+            ]),
+            2,
+            Some(100.0),
+        );
+
+        assert_eq!(s.next().await.unwrap().unwrap().ref_id, 0);
+        assert_eq!(s.next().await.unwrap().unwrap().ref_id, 1);
+
+        let next = tokio::time::timeout(SHORT, s.next())
+            .await
+            .expect("fatal-status device was never marked finished");
+        assert!(next.is_none());
+    }
+
+    // A warning (positive) status is not terminal -- DPM may follow it
+    // with real data (see `DataMerge::filter_and_update_latest`) -- so
+    // it must NOT finish the device.
+    #[tokio::test]
+    async fn test_warning_status_does_not_finish_device() {
+        let mut s = super::end_stream_at(
+            then_open(vec![ok(0, vec![status_info(5)])]),
+            1,
+            Some(100.0),
+        );
+
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![status_info(5)]);
+        assert!(
+            tokio::time::timeout(SHORT, s.next()).await.is_err(),
+            "a warning status must leave the stream open"
+        );
     }
 }

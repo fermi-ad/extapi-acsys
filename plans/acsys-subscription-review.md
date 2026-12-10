@@ -31,7 +31,10 @@ So for an ACNET-only device with no data, or one that is genuinely not found, th
 
 Fix: make `seek_to_data_array` distinguish "EOF before key" (treat as empty) from a real I/O error. Add a test with a `[]` body.
 
-### H3. `EndOnDate` never completes a device that reported a `StatusReply`
+### H3. `EndOnDate` never completes a device that reported a `StatusReply` — FIXED (see caveat)
+
+Caveat: `EndOnDate` sits after `merge`, so it can't tell whether a fatal status came from the archive leg or the live leg. If the archive leg reports a fatal status (e.g. the NOT_FOUND the archive race synthesizes) for the *only* device but the live leg could still have delivered data, the stream now closes after that status instead of continuing with live data until `endTime`. Verify against DPM behaviour: does a device unknown to the logger but valid live exist in practice?
+
 [`end_on_date.rs`](../src/graphql/acsys/data_stream/end_on_date.rs:81)
 
 The `StatusReply` exemption keeps the item. A device is only removed from `remaining` when an item is empty after `retain` ([line 92](../src/graphql/acsys/data_stream/end_on_date.rs:92)). A device that returned a fatal status (not found, bad status) sends nothing more, so its ref_id stays in `remaining`.
