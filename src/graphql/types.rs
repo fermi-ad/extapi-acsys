@@ -152,42 +152,83 @@ pub struct DevValue {
 impl From<DevValue> for device::Value {
     #[inline(never)]
     fn from(val: DevValue) -> Self {
-        val.int_val
-            .map(|v| device::Value {
+        match val {
+            // TODO: Need to make an integer a valid device type.
+            DevValue {
+                int_val: Some(v),
+                scalar_val: _,
+                scalar_array_val: _,
+                raw_val: _,
+                text_val: _,
+                text_array_val: _,
+            } => device::Value {
                 value: Some(device::value::Value::Scalar(v as f64)),
-            })
-            .or_else(|| {
-                val.scalar_val.map(|v| device::Value {
-                    value: Some(device::value::Value::Scalar(v)),
-                })
-            })
-            .or_else(|| {
-                val.scalar_array_val.map(|v| device::Value {
-                    value: Some(device::value::Value::ScalarArr(
-                        device::value::ScalarArray { value: v },
-                    )),
-                })
-            })
-            .or_else(|| {
-                val.raw_val.map(|v| device::Value {
-                    value: Some(device::value::Value::Raw(v)),
-                })
-            })
-            .or_else(|| {
-                val.text_val.map(|v| device::Value {
-                    value: Some(device::value::Value::Text(v)),
-                })
-            })
-            .or_else(|| {
-                val.text_array_val.map(|v| device::Value {
-                    value: Some(device::value::Value::TextArr(
-                        device::value::TextArray { value: v },
-                    )),
-                })
-            })
-            .unwrap_or_else(|| device::Value {
+            },
+            DevValue {
+                int_val: None,
+                scalar_val: Some(v),
+                scalar_array_val: _,
+                raw_val: _,
+                text_val: _,
+                text_array_val: _,
+            } => device::Value {
+                value: Some(device::value::Value::Scalar(v)),
+            },
+            DevValue {
+                int_val: None,
+                scalar_val: None,
+                scalar_array_val: Some(v),
+                raw_val: _,
+                text_val: _,
+                text_array_val: _,
+            } => device::Value {
+                value: Some(device::value::Value::ScalarArr(
+                    device::value::ScalarArray { value: v },
+                )),
+            },
+            DevValue {
+                int_val: None,
+                scalar_val: None,
+                scalar_array_val: None,
+                raw_val: Some(v),
+                text_val: _,
+                text_array_val: _,
+            } => device::Value {
+                value: Some(device::value::Value::Raw(v)),
+            },
+            DevValue {
+                int_val: None,
+                scalar_val: None,
+                scalar_array_val: None,
+                raw_val: None,
+                text_val: Some(v),
+                text_array_val: _,
+            } => device::Value {
+                value: Some(device::value::Value::Text(v)),
+            },
+            DevValue {
+                int_val: None,
+                scalar_val: None,
+                scalar_array_val: None,
+                raw_val: None,
+                text_val: None,
+                text_array_val: Some(v),
+            } => device::Value {
+                value: Some(device::value::Value::TextArr(
+                    device::value::TextArray { value: v },
+                )),
+            },
+            DevValue {
+                int_val: None,
+                scalar_val: None,
+                scalar_array_val: None,
+                raw_val: None,
+                text_val: None,
+                text_array_val: None,
+            } => device::Value {
                 value: Some(device::value::Value::Raw(vec![])),
-            })
+            },
+        }
     }
 }
 
