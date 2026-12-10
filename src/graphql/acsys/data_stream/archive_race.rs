@@ -89,8 +89,12 @@ pub enum ArchiveRace<const NOT_FOUND: i16, SE, SA> {
     // One side produced real data; it's now the sole, permanent
     // source of every subsequent item. `Either` already implements
     // `Stream` for two streams sharing an `Item` type, so there's no
-    // need for a bespoke "which side won" enum here.
-    Won(Either<SE, SA>),
+    // need for a bespoke "which side won" enum here. The `bool` is
+    // `true` once the winner has emitted a terminal item (its own
+    // empty sentinel, or an `Err`); if it instead closes naturally
+    // (as `epics_archived_data` does) we must synthesize the empty
+    // sentinel ourselves -- see `empty_reply`.
+    Won(Either<SE, SA>, bool),
     // The race has concluded without a winner (either a "device not
     // found" error, a combined/single transport error, or a
     // successful empty result was already yielded). No further items
@@ -165,6 +169,19 @@ where
     }
 }
 
+// The empty-`data` sentinel meaning "this device's archive is done".
+// `DataMerge` (keyed per-device via `StreamMap` in `accelerator_data`)
+// needs to see one for *each* device to take that device's
+// `DataChannel` out of buffering mode; a bare close is silently
+// dropped by `StreamMap` and leaves live data buffering until every
+// other device's archive also finishes.
+fn empty_reply() -> DataReplyResult {
+    Ok(global::DataReply {
+        ref_id: 0,
+        data: vec![],
+    })
+}
+
 // Builds the combined "X archiver unavailable" message for whichever
 // side(s) reported a transport-level failure.
 fn combine_errors(epics: Option<Error>, acnet: Option<Error>) -> Error {
@@ -190,12 +207,8 @@ fn combine_errors(epics: Option<Error>, acnet: Option<Error>) -> Error {
 // `StatusReply` carrying `not_found` and close -- ordinary data, not
 // an `Err` (see the module doc comment). Otherwise the device is
 // valid: emit one final empty-`data` `DataReply` rather than simply
-// closing, matching `ArchiveStream`'s own empty-array sentinel --
-// `DataMerge` (keyed per-device via `StreamMap` in
-// `accelerator_data`) needs to see that sentinel for *this* device to
-// leave its `DataChannel`'s buffering mode; a bare close would
-// instead leave it buffering live data indefinitely until every
-// other device's race also finished.
+// closing, matching `ArchiveStream`'s own empty-array sentinel (see
+// `empty_reply` for why a bare close isn't enough).
 fn resolve_race(
     _epics: Outcome, acnet: Outcome, not_found: i16,
 ) -> Poll<Option<DataReplyResult>> {
@@ -210,10 +223,7 @@ fn resolve_race(
             }],
         })))
     } else {
-        Poll::Ready(Some(Ok(global::DataReply {
-            ref_id: 0,
-            data: vec![],
-        })))
+        Poll::Ready(Some(empty_reply()))
     }
 }
 
@@ -232,10 +242,28 @@ where
         match mem::replace(this, ArchiveRace::Done) {
             ArchiveRace::Done => Poll::Ready(None),
 
-            ArchiveRace::Won(mut winner) => {
-                let poll = winner.poll_next_unpin(ctxt);
-                *this = ArchiveRace::Won(winner);
-                poll
+            ArchiveRace::Won(mut winner, closed) => {
+                match winner.poll_next_unpin(ctxt) {
+                    Poll::Pending => {
+                        *this = ArchiveRace::Won(winner, closed);
+                        Poll::Pending
+                    }
+                    // Natural close with no terminal item (the
+                    // successful EPICS path): emit the sentinel
+                    // ourselves. `this` is already `Done`, so the
+                    // following poll closes the stream.
+                    Poll::Ready(None) if !closed => {
+                        Poll::Ready(Some(empty_reply()))
+                    }
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Ready(Some(item)) => {
+                        let closed = item
+                            .as_ref()
+                            .map_or(true, |reply| reply.data.is_empty());
+                        *this = ArchiveRace::Won(winner, closed);
+                        Poll::Ready(Some(item))
+                    }
+                }
             }
 
             ArchiveRace::Both {
@@ -250,11 +278,11 @@ where
                 // poll: real data from one archiver makes a
                 // connectivity problem with the other irrelevant.
                 (Classified::Win(item), _) => {
-                    *this = ArchiveRace::Won(Either::Left(epics));
+                    *this = ArchiveRace::Won(Either::Left(epics), false);
                     Poll::Ready(Some(item))
                 }
                 (_, Classified::Win(item)) => {
-                    *this = ArchiveRace::Won(Either::Right(acnet));
+                    *this = ArchiveRace::Won(Either::Right(acnet), false);
                     Poll::Ready(Some(item))
                 }
 
@@ -300,7 +328,7 @@ where
             ArchiveRace::EpicsSettled { outcome, mut acnet } => {
                 match classify::<NOT_FOUND, _>(&mut acnet, ctxt) {
                     Classified::Win(item) => {
-                        *this = ArchiveRace::Won(Either::Right(acnet));
+                        *this = ArchiveRace::Won(Either::Right(acnet), false);
                         Poll::Ready(Some(item))
                     }
                     // EPICS didn't error -- only ACNET did -- so only
@@ -321,7 +349,7 @@ where
             ArchiveRace::AcnetSettled { mut epics, outcome } => {
                 match classify::<NOT_FOUND, _>(&mut epics, ctxt) {
                     Classified::Win(item) => {
-                        *this = ArchiveRace::Won(Either::Left(epics));
+                        *this = ArchiveRace::Won(Either::Left(epics), false);
                         Poll::Ready(Some(item))
                     }
                     Classified::Error(e) => {
@@ -342,7 +370,7 @@ where
                     // ACNET wins even though EPICS already errored --
                     // the held-onto error is simply discarded.
                     Classified::Win(item) => {
-                        *this = ArchiveRace::Won(Either::Right(acnet));
+                        *this = ArchiveRace::Won(Either::Right(acnet), false);
                         Poll::Ready(Some(item))
                     }
                     Classified::Error(a) => Poll::Ready(Some(Err(
@@ -365,7 +393,7 @@ where
             ArchiveRace::AcnetErrored { mut epics, error } => {
                 match classify::<NOT_FOUND, _>(&mut epics, ctxt) {
                     Classified::Win(item) => {
-                        *this = ArchiveRace::Won(Either::Left(epics));
+                        *this = ArchiveRace::Won(Either::Left(epics), false);
                         Poll::Ready(Some(item))
                     }
                     Classified::Error(e) => Poll::Ready(Some(Err(
@@ -497,6 +525,7 @@ mod test {
             "ACNET side should have been dropped once EPICS won"
         );
         assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(2.0)]);
+        assert!(s.next().await.unwrap().unwrap().data.is_empty());
         assert!(s.next().await.is_none());
     }
 
@@ -517,6 +546,7 @@ mod test {
             "EPICS side should have been dropped once ACNET won"
         );
         assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(2.0)]);
+        assert!(s.next().await.unwrap().unwrap().data.is_empty());
         assert!(s.next().await.is_none());
     }
 
@@ -529,6 +559,35 @@ mod test {
         assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
         assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(2.0)]);
         assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(3.0)]);
+        // The winner closed without its own sentinel (like the
+        // EPICS path), so the race synthesizes one before closing.
+        assert!(s.next().await.unwrap().unwrap().data.is_empty());
+        assert!(s.next().await.is_none());
+    }
+
+    // A winner that already emits its own empty sentinel (the ACNET
+    // path) must not get a second, synthesized one.
+    #[tokio::test]
+    async fn test_winner_with_own_sentinel_is_not_given_a_second_one() {
+        let epics = stream::iter(vec![ok(1.0), empty()]);
+        let acnet = stream::pending::<archive_race::DataReplyResult>();
+        let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
+
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
+        assert!(s.next().await.unwrap().unwrap().data.is_empty());
+        assert!(s.next().await.is_none());
+    }
+
+    // A winner that dies with an error is terminal: no sentinel is
+    // synthesized after the `Err`.
+    #[tokio::test]
+    async fn test_winner_error_is_not_followed_by_a_synthesized_sentinel() {
+        let epics = stream::iter(vec![ok(1.0), Err(Error::new("boom"))]);
+        let acnet = stream::pending::<archive_race::DataReplyResult>();
+        let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
+
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
+        assert!(s.next().await.unwrap().is_err());
         assert!(s.next().await.is_none());
     }
 
@@ -956,6 +1015,79 @@ mod test {
 
         assert_eq!(item.ref_id, 0);
         assert_eq!(item.data, vec![data_info(1.0)]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression test (code-review finding): the sentinel contract
+    // also applies when a race has a *winner*. The successful EPICS
+    // path ends naturally after its data, with no empty sentinel, so
+    // `ArchiveRace` used to forward that bare close. `StreamMap` then
+    // silently dropped the device's entry, `DataMerge` never saw an
+    // empty archive reply for that `ref_id`, and its live data stayed
+    // buffered until *every* device's archive finished (delayed, or
+    // overflowing and killing the whole subscription).
+    //
+    // Device 0: EPICS wins with finite data then closes; ACNET never
+    // answers. Device 1: neither archiver ever answers. Device 0's
+    // live data must still flow without waiting on device 1.
+    #[tokio::test]
+    async fn test_winning_finite_epics_stream_in_multi_device_streammap_does_not_starve_live_data()
+     {
+        type Boxed = Pin<
+            Box<
+                dyn futures::Stream<Item = archive_race::DataReplyResult>
+                    + Send,
+            >,
+        >;
+
+        let dev0: Boxed = Box::pin(race_archives::<NOT_FOUND, _, _>(
+            stream::iter(vec![ok(1.0)]),
+            stream::pending::<archive_race::DataReplyResult>(),
+        ));
+        let dev1: Boxed = Box::pin(race_archives::<NOT_FOUND, _, _>(
+            stream::pending::<archive_race::DataReplyResult>(),
+            stream::pending::<archive_race::DataReplyResult>(),
+        ));
+
+        let mut streams = tokio_stream::StreamMap::new();
+        streams.insert(0i32, dev0);
+        streams.insert(1i32, dev1);
+
+        let archived = tokio_stream::StreamExt::map(streams, |(id, result)| {
+            result.map(|mut reply| {
+                reply.ref_id = id;
+                reply
+            })
+        });
+
+        let live_input = vec![Ok(global::DataReply {
+            ref_id: 0,
+            data: vec![data_info(2.0)],
+        })];
+
+        let mut s = merge(Some(archived), Some(stream::iter(live_input)));
+        let next = std::time::Duration::from_millis(200);
+
+        // Device 0's archived data comes first...
+        let item = tokio::time::timeout(next, s.next())
+            .await
+            .expect("archived data should arrive")
+            .unwrap()
+            .unwrap();
+        assert_eq!((item.ref_id, item.data), (0, vec![data_info(1.0)]));
+
+        // ...then its live data, even though device 1's archive is
+        // still in flight. Without the synthesized sentinel this
+        // times out: the live reading sits in device 0's buffer.
+        let item = tokio::time::timeout(next, s.next())
+            .await
+            .expect(
+                "device 0's live data must not be starved by device 1's \
+                 still-pending archive race",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!((item.ref_id, item.data), (0, vec![data_info(2.0)]));
     }
 
     // -----------------------------------------------------------------------
