@@ -3,14 +3,8 @@
 // pending readings are sent. If a waveform comes in, each waveform is
 // forwarded one at a time. The first element returned by the stream
 // determines what data is forwarded.
-//
-// A transport-level failure (the inner stream yielding `Err`) is
-// forwarded to the caller exactly once and the stream then closes
-// permanently -- the inner stream (whose upstream gRPC/HTTP
-// connection has already failed) is never polled again.
 
-use super::{DataReplyResult, global};
-use async_graphql::Error;
+use super::global;
 use futures::Stream;
 use futures_util::StreamExt;
 use std::{pin::Pin, task::Poll};
@@ -25,7 +19,7 @@ enum StreamState {
 
 pub struct GroupScalars<const MAX_PAYLOAD: usize, S>
 where
-    S: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    S: Stream<Item = global::DataReply> + Send + 'static + Unpin,
 {
     archived: S,
     state: StreamState,
@@ -33,7 +27,7 @@ where
 
 impl<const MAX_PAYLOAD: usize, S> GroupScalars<MAX_PAYLOAD, S>
 where
-    S: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    S: Stream<Item = global::DataReply> + Send + 'static + Unpin,
 {
     #[inline(never)]
     pub fn new(archived: S) -> Self {
@@ -48,16 +42,16 @@ pub fn group_scalars<const MAX_PAYLOAD: usize, S>(
     s: S,
 ) -> GroupScalars<MAX_PAYLOAD, S>
 where
-    S: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    S: Stream<Item = global::DataReply> + Send + 'static + Unpin,
 {
     GroupScalars::<MAX_PAYLOAD, S>::new(s)
 }
 
 impl<const MAX_PAYLOAD: usize, S> Stream for GroupScalars<MAX_PAYLOAD, S>
 where
-    S: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    S: Stream<Item = global::DataReply> + Send + 'static + Unpin,
 {
-    type Item = DataReplyResult;
+    type Item = global::DataReply;
 
     fn poll_next(
         mut self: Pin<&mut Self>, ctxt: &mut std::task::Context<'_>,
@@ -73,19 +67,10 @@ where
             }
 
             match self.archived.poll_next_unpin(ctxt) {
-                // The upstream stream reported a transport-level
-                // failure. The underlying gRPC/HTTP connection has
-                // already closed, so forward the error once and
-                // permanently stop polling.
-                Poll::Ready(Some(Err(e))) => {
-                    self.state = StreamState::Done;
-                    break Poll::Ready(Some(Err(e)));
-                }
-
                 // The stream returned data. Handle the packet
                 // appropriately, based upon the determined stream
                 // type.
-                Poll::Ready(Some(Ok(mut payload))) => match &mut self.state {
+                Poll::Ready(Some(mut payload)) => match &mut self.state {
                     StreamState::Done => unreachable!(),
 
                     // The stream type hasn't been determined. Look at
@@ -110,7 +95,7 @@ where
                                 tmp.data
                                     .extend(payload.data.drain(..MAX_PAYLOAD));
                                 self.state = StreamState::Scalar(payload);
-                                break Poll::Ready(Some(Ok(tmp)));
+                                break Poll::Ready(Some(tmp));
                             } else {
                                 self.state = StreamState::Scalar(payload);
                             }
@@ -127,28 +112,22 @@ where
                             ..,
                         ] => {
                             self.state = StreamState::Waveform;
-                            break Poll::Ready(Some(Ok(payload)));
+                            break Poll::Ready(Some(payload));
                         }
 
                         // We don't handle other types of data yet.
-                        // This is a genuine protocol-level problem --
-                        // surface it as an error instead of silently
-                        // closing the stream.
                         _ => {
-                            let err = Error::new(
-                                "archive stream contained non-scalar / non-waveform data",
+                            warn!(
+                                "archive stream contained non-scalar / non-waveform data"
                             );
-
-                            warn!("{}", err.message);
-                            self.state = StreamState::Done;
-                            break Poll::Ready(Some(Err(err)));
+                            break Poll::Ready(None);
                         }
                     },
 
                     // For waveform streams, each packet is simply
                     // forwarded.
                     StreamState::Waveform => {
-                        break Poll::Ready(Some(Ok(payload)));
+                        break Poll::Ready(Some(payload));
                     }
 
                     // If this is a Scalar stream, we append the
@@ -181,7 +160,7 @@ where
                             // and dropped.
 
                             std::mem::swap(pending, &mut payload);
-                            break Poll::Ready(Some(Ok(payload)));
+                            break Poll::Ready(Some(payload));
                         }
                     }
                 },
@@ -201,7 +180,7 @@ where
 
                         std::mem::swap(pending, &mut tmp);
                         self.state = StreamState::Done;
-                        break Poll::Ready(Some(Ok(tmp)));
+                        break Poll::Ready(Some(tmp));
                     }
                     break Poll::Ready(None);
                 }
@@ -255,39 +234,39 @@ mod test {
     async fn test_grouping_waveforms() {
         use futures::stream::{self, StreamExt};
 
-        let input = vec![
-            Ok(global::DataReply {
+        let input = &[
+            global::DataReply {
                 ref_id: 0,
                 data: vec![waveform_info(100.0)],
-            }),
-            Ok(global::DataReply {
+            },
+            global::DataReply {
                 ref_id: 0,
                 data: vec![waveform_info(110.0)],
-            }),
+            },
             // Should return both waveforms.
-            Ok(global::DataReply {
+            global::DataReply {
                 ref_id: 0,
                 data: vec![waveform_info(120.0), waveform_info(130.0)],
-            }),
+            },
         ];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
+        let mut s = super::group_scalars::<4, _>(stream::iter(input.clone()));
 
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![waveform_info(100.0)]
             },
         );
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![waveform_info(110.0),]
             },
         );
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![waveform_info(120.0), waveform_info(130.0)]
@@ -301,14 +280,14 @@ mod test {
     async fn test_single_waveform() {
         use futures::stream::{self, StreamExt};
 
-        let input = vec![Ok(global::DataReply {
+        let input = &[global::DataReply {
             ref_id: 3,
             data: vec![waveform_info(50.0)],
-        })];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
+        }];
+        let mut s = super::group_scalars::<4, _>(stream::iter(input.clone()));
 
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 3,
                 data: vec![waveform_info(50.0)]
@@ -324,29 +303,29 @@ mod test {
     async fn test_grouping_scalars() {
         use futures::stream::{self, StreamExt};
 
-        let input = vec![
-            Ok(global::DataReply {
+        let input = &[
+            global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(100.0)],
-            }),
-            Ok(global::DataReply {
+            },
+            global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(110.0)],
-            }),
+            },
             // Should return both waveforms.
-            Ok(global::DataReply {
+            global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(120.0), scalar_info(130.0)],
-            }),
-            Ok(global::DataReply {
+            },
+            global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(140.0)],
-            }),
+            },
         ];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
+        let mut s = super::group_scalars::<4, _>(stream::iter(input.clone()));
 
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![
@@ -358,7 +337,7 @@ mod test {
             },
         );
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(140.0),]
@@ -373,14 +352,14 @@ mod test {
     async fn test_single_scalar_flushed_on_close() {
         use futures::stream::{self, StreamExt};
 
-        let input = vec![Ok(global::DataReply {
+        let input = &[global::DataReply {
             ref_id: 7,
             data: vec![scalar_info(42.0)],
-        })];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
+        }];
+        let mut s = super::group_scalars::<4, _>(stream::iter(input.clone()));
 
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 7,
                 data: vec![scalar_info(42.0)]
@@ -396,18 +375,16 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         // 4 individual packets → one full chunk of 4, nothing left over.
-        let input: Vec<super::DataReplyResult> = (0..4)
-            .map(|i| {
-                Ok(global::DataReply {
-                    ref_id: 0,
-                    data: vec![scalar_info(i as f64 * 10.0)],
-                })
+        let input: Vec<global::DataReply> = (0..4)
+            .map(|i| global::DataReply {
+                ref_id: 0,
+                data: vec![scalar_info(i as f64 * 10.0)],
             })
             .collect();
         let mut s = super::group_scalars::<4, _>(stream::iter(input));
 
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![
@@ -428,7 +405,7 @@ mod test {
     async fn test_first_packet_exactly_max_payload() {
         use futures::stream::{self, StreamExt};
 
-        let input = vec![Ok(global::DataReply {
+        let input = &[global::DataReply {
             ref_id: 0,
             data: vec![
                 scalar_info(1.0),
@@ -436,11 +413,11 @@ mod test {
                 scalar_info(3.0),
                 scalar_info(4.0),
             ],
-        })];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
+        }];
+        let mut s = super::group_scalars::<4, _>(stream::iter(input.clone()));
 
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![
@@ -462,7 +439,7 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         // 6 scalars in one shot with MAX_PAYLOAD = 4.
-        let input = vec![Ok(global::DataReply {
+        let input = &[global::DataReply {
             ref_id: 0,
             data: vec![
                 scalar_info(1.0),
@@ -472,12 +449,12 @@ mod test {
                 scalar_info(5.0),
                 scalar_info(6.0),
             ],
-        })];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
+        }];
+        let mut s = super::group_scalars::<4, _>(stream::iter(input.clone()));
 
         // First chunk: the first MAX_PAYLOAD items.
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![
@@ -490,7 +467,7 @@ mod test {
         );
         // Remaining 2 items flushed when the source closes.
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(5.0), scalar_info(6.0),]
@@ -511,14 +488,14 @@ mod test {
         // 10 scalars in one packet, MAX_PAYLOAD = 3.
         // Poll 1 (Unknown state): emits [0,1,2], stores [3..9] as pending.
         // Poll 2 (stream closes): flushes all 7 remaining items as one chunk.
-        let input = vec![Ok(global::DataReply {
+        let input = &[global::DataReply {
             ref_id: 0,
             data: (0..10).map(|i| scalar_info(i as f64)).collect(),
-        })];
-        let mut s = super::group_scalars::<3, _>(stream::iter(input));
+        }];
+        let mut s = super::group_scalars::<3, _>(stream::iter(input.clone()));
 
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![
@@ -531,7 +508,7 @@ mod test {
         // The remaining 7 items are flushed as a single chunk when the source
         // stream closes — the implementation does not re-split pending data.
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: (3..10)
@@ -547,19 +524,17 @@ mod test {
     async fn test_max_payload_one_emits_each_scalar_immediately() {
         use futures::stream::{self, StreamExt};
 
-        let input: Vec<super::DataReplyResult> = (0..4)
-            .map(|i| {
-                Ok(global::DataReply {
-                    ref_id: 0,
-                    data: vec![scalar_info(i as f64 * 5.0)],
-                })
+        let input: Vec<global::DataReply> = (0..4)
+            .map(|i| global::DataReply {
+                ref_id: 0,
+                data: vec![scalar_info(i as f64 * 5.0)],
             })
             .collect();
         let mut s = super::group_scalars::<1, _>(stream::iter(input));
 
         for i in 0..4u32 {
             assert_eq!(
-                s.next().await.unwrap().unwrap(),
+                s.next().await.unwrap(),
                 global::DataReply {
                     ref_id: 0,
                     data: vec![scalar_info(i as f64 * 5.0)]
@@ -575,21 +550,19 @@ mod test {
     async fn test_ref_id_is_preserved() {
         use futures::stream::{self, StreamExt};
 
-        let input: Vec<super::DataReplyResult> = (0..6)
-            .map(|i| {
-                Ok(global::DataReply {
-                    ref_id: 42,
-                    data: vec![scalar_info(i as f64)],
-                })
+        let input: Vec<global::DataReply> = (0..6)
+            .map(|i| global::DataReply {
+                ref_id: 42,
+                data: vec![scalar_info(i as f64)],
             })
             .collect();
         let mut s = super::group_scalars::<4, _>(stream::iter(input));
 
-        let chunk1 = s.next().await.unwrap().unwrap();
+        let chunk1 = s.next().await.unwrap();
         assert_eq!(chunk1.ref_id, 42);
         assert_eq!(chunk1.data.len(), 4);
 
-        let chunk2 = s.next().await.unwrap().unwrap();
+        let chunk2 = s.next().await.unwrap();
         assert_eq!(chunk2.ref_id, 42);
         assert_eq!(chunk2.data.len(), 2);
 
@@ -604,7 +577,7 @@ mod test {
     async fn test_empty_stream() {
         use futures::stream::{self, StreamExt};
 
-        let input: Vec<super::DataReplyResult> = vec![];
+        let input: Vec<global::DataReply> = vec![];
         let mut s = super::group_scalars::<4, _>(stream::iter(input));
 
         assert!(s.next().await.is_none());
@@ -614,28 +587,25 @@ mod test {
     // Unknown / unsupported data-type tests
 
     // A packet whose first element is neither Scalar nor ScalarArray must
-    // cause the stream to yield an `Err` and then terminate.
+    // cause the stream to terminate immediately.
     #[tokio::test]
     async fn test_unknown_data_type_terminates_stream() {
         use futures::stream::{self, StreamExt};
 
-        let input = vec![
-            Ok(global::DataReply {
+        let input = &[
+            global::DataReply {
                 ref_id: 0,
                 data: vec![status_info(1.0)],
-            }),
+            },
             // This packet should never be reached.
-            Ok(global::DataReply {
+            global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(2.0)],
-            }),
+            },
         ];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
+        let mut s = super::group_scalars::<4, _>(stream::iter(input.clone()));
 
-        // The stream must yield an error, then close.
-        let err = s.next().await.unwrap().unwrap_err();
-        assert!(err.message.contains("non-scalar"), "{}", err.message);
-
+        // The stream must close without yielding any item.
         assert!(s.next().await.is_none());
     }
 
@@ -650,24 +620,24 @@ mod test {
 
         // MAX_PAYLOAD = 4; first two packets contribute 2 each (fills buffer),
         // third packet contributes 1 (flushed on close).
-        let input = vec![
-            Ok(global::DataReply {
+        let input = &[
+            global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(1.0), scalar_info(2.0)],
-            }),
-            Ok(global::DataReply {
+            },
+            global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(3.0), scalar_info(4.0)],
-            }),
-            Ok(global::DataReply {
+            },
+            global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(5.0)],
-            }),
+            },
         ];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
+        let mut s = super::group_scalars::<4, _>(stream::iter(input.clone()));
 
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![
@@ -679,7 +649,7 @@ mod test {
             },
         );
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(5.0)]
@@ -697,28 +667,28 @@ mod test {
 
         // Pending has 3 items; next packet has 3 items; MAX_PAYLOAD = 4.
         // Expected: emit [a,b,c,d], then flush [e,f].
-        let input = vec![
-            Ok(global::DataReply {
+        let input = &[
+            global::DataReply {
                 ref_id: 0,
                 data: vec![
                     scalar_info(1.0),
                     scalar_info(2.0),
                     scalar_info(3.0),
                 ],
-            }),
-            Ok(global::DataReply {
+            },
+            global::DataReply {
                 ref_id: 0,
                 data: vec![
                     scalar_info(4.0),
                     scalar_info(5.0),
                     scalar_info(6.0),
                 ],
-            }),
+            },
         ];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
+        let mut s = super::group_scalars::<4, _>(stream::iter(input.clone()));
 
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![
@@ -730,91 +700,12 @@ mod test {
             },
         );
         assert_eq!(
-            s.next().await.unwrap().unwrap(),
+            s.next().await.unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![scalar_info(5.0), scalar_info(6.0),]
             },
         );
-        assert!(s.next().await.is_none());
-    }
-
-    // -----------------------------------------------------------------------
-    // Error-propagation / resource-leak tests
-
-    // A transport-level `Err` in Unknown state is forwarded and the
-    // stream then closes for good.
-    #[tokio::test]
-    async fn test_transport_error_in_unknown_state() {
-        use futures::stream::{self, StreamExt};
-
-        let input = vec![
-            Err(async_graphql::Error::new("archiver connection reset")),
-            // Must never be delivered.
-            Ok(global::DataReply {
-                ref_id: 0,
-                data: vec![scalar_info(1.0)],
-            }),
-        ];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
-
-        let err = s.next().await.unwrap().unwrap_err();
-        assert_eq!(err.message, "archiver connection reset");
-
-        assert!(s.next().await.is_none());
-        assert!(s.next().await.is_none());
-    }
-
-    // A transport-level `Err` while in Scalar-accumulation state must
-    // still be forwarded immediately -- any pending buffered data is
-    // lost (the error takes precedence), and the stream closes for
-    // good afterward.
-    #[tokio::test]
-    async fn test_transport_error_while_accumulating_scalars() {
-        use futures::stream::{self, StreamExt};
-
-        let input = vec![
-            Ok(global::DataReply {
-                ref_id: 0,
-                data: vec![scalar_info(1.0), scalar_info(2.0)],
-            }),
-            Err(async_graphql::Error::new("mid-stream failure")),
-            // Must never be delivered.
-            Ok(global::DataReply {
-                ref_id: 0,
-                data: vec![scalar_info(3.0)],
-            }),
-        ];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
-
-        let err = s.next().await.unwrap().unwrap_err();
-        assert_eq!(err.message, "mid-stream failure");
-
-        assert!(s.next().await.is_none());
-        assert!(s.next().await.is_none());
-    }
-
-    // A transport-level `Err` while in Waveform state is forwarded and
-    // the stream closes.
-    #[tokio::test]
-    async fn test_transport_error_while_waveform() {
-        use futures::stream::{self, StreamExt};
-
-        let input = vec![
-            Ok(global::DataReply {
-                ref_id: 0,
-                data: vec![waveform_info(1.0)],
-            }),
-            Err(async_graphql::Error::new("waveform stream broke")),
-        ];
-        let mut s = super::group_scalars::<4, _>(stream::iter(input));
-
-        let r = s.next().await.unwrap().unwrap();
-        assert_eq!(r.data, vec![waveform_info(1.0)]);
-
-        let err = s.next().await.unwrap().unwrap_err();
-        assert_eq!(err.message, "waveform stream broke");
-
         assert!(s.next().await.is_none());
     }
 }
