@@ -1032,10 +1032,12 @@ impl ACSysSubscriptions {
                 return Err(Error::new(msg));
             }
 
-            warn!(
-                "EPICS archiver returned {status} for {}",
-                device_name(&device)
-            );
+            if status != 404 {
+                warn!(
+                    "EPICS archiver returned {status} for {}",
+                    device_name(&device)
+                );
+            }
             return Ok(Either::Left(stream::iter(vec![Ok(
                 global::DataReply {
                     ref_id: 0,
