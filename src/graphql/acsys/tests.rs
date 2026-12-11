@@ -890,3 +890,292 @@ fn test_apply_x_axis_truncates_mismatched_lengths() {
         ]
     );
 }
+
+// -----------------------------------------------------------------------
+// reading_to_reply / xlat_reply
+//
+// Regression tests for a panic found in production: a DPM reading
+// whose `data` payload is a device type that `DataType::try_from`
+// doesn't translate (or is simply missing required fields) must
+// produce a `DataReplyResult::Err`, never panic the subscription
+// task via `.unwrap()`.
+
+use crate::g_rpc::proto::{
+    common::device,
+    google::protobuf::Timestamp,
+    services::daq::{Reading, ReadingReply, Readings, reading_reply},
+};
+
+#[allow(deprecated)]
+fn reading_with(
+    timestamp: Option<Timestamp>, data: Option<device::Value>,
+) -> ReadingReply {
+    ReadingReply {
+        index: 0,
+        value: Some(reading_reply::Value::Readings(Readings {
+            reading: vec![Reading {
+                timestamp,
+                data,
+                status: None,
+            }],
+        })),
+    }
+}
+
+fn ts(seconds: i64) -> Timestamp {
+    Timestamp { seconds, nanos: 0 }
+}
+
+fn analog_alarm() -> device::value::AnalogAlarm {
+    device::value::AnalogAlarm {
+        minimum: 0.0,
+        maximum: 0.0,
+        alarm_enable: false,
+        alarm_status: false,
+        abort: false,
+        abort_inhibit: false,
+        tries_needed: 0,
+        tries_now: 0,
+    }
+}
+
+// A device type that `DataType::try_from` doesn't yet translate
+// (e.g. an analog-alarm payload) must surface as an `Err`, not panic.
+#[test]
+fn test_reading_to_reply_untranslated_device_type_is_err() {
+    let rdg = reading_with(
+        Some(ts(100)),
+        Some(device::Value {
+            value: Some(device::value::Value::AnaAlarm(analog_alarm())),
+        }),
+    );
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(
+        err.message.contains("don't yet translate"),
+        "{}",
+        err.message
+    );
+}
+
+// A reading with no timestamp must be an `Err`, not a panic on
+// `.unwrap()`.
+#[test]
+fn test_reading_to_reply_missing_timestamp_is_err() {
+    let rdg = reading_with(
+        None,
+        Some(device::Value {
+            value: Some(device::value::Value::Scalar(1.0)),
+        }),
+    );
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(err.message.contains("timestamp"), "{}", err.message);
+}
+
+// A reading with no `data` payload at all must be an `Err`.
+#[test]
+fn test_reading_to_reply_missing_data_is_err() {
+    let rdg = reading_with(Some(ts(100)), None);
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(err.message.contains("no data"), "{}", err.message);
+}
+
+// A `ReadingReply` with neither `Readings` nor `Status` set (the
+// `None` arm, previously `unreachable!()`) must be an `Err`.
+#[test]
+fn test_reading_to_reply_missing_value_is_err() {
+    let rdg = ReadingReply {
+        index: 0,
+        value: None,
+    };
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(err.message.contains("missing"), "{}", err.message);
+}
+
+// A well-formed Scalar reading still succeeds (no regression on the
+// happy path).
+#[test]
+fn test_reading_to_reply_scalar_succeeds() {
+    let rdg = reading_with(
+        Some(ts(100)),
+        Some(device::Value {
+            value: Some(device::value::Value::Scalar(42.0)),
+        }),
+    );
+
+    let reply = reading_to_reply(rdg).unwrap();
+    assert_eq!(reply.ref_id, 0);
+    assert_eq!(reply.data.len(), 1);
+    assert_eq!(reply.data[0].timestamp, 100.0);
+}
+
+// `xlat_reply` must propagate a `reading_to_reply` failure as an
+// `Err` rather than panicking when the gRPC call itself succeeded
+// but returned a malformed payload.
+#[test]
+fn test_xlat_reply_propagates_malformed_payload_error() {
+    let rdg = reading_with(
+        Some(ts(1)),
+        Some(device::Value {
+            value: Some(device::value::Value::AnaAlarm(analog_alarm())),
+        }),
+    );
+
+    let result = xlat_reply(Ok(rdg));
+    assert!(result.is_err());
+}
+
+// -----------------------------------------------------------------------
+// trim_stale_live_data
+//
+// Regression test for the bug reported in the postmortem: DPM's
+// "device not found" notification arrives in-band as a `StatusReply`
+// stamped with a synthetic `now()` timestamp (see `reading_to_reply`).
+// When the live leg's `start_time` cutoff is in the future (an
+// explicit future `start_time`, or `validate_timestamp: true`), that
+// synthetic stamp is always "stale" relative to the cutoff, so
+// `connect_live`'s timestamp filter must not silently drop it --
+// doing so leaves the client with no error at all, just a
+// subscription that quietly ends (DPM never sends another reply for
+// that index once a status has been returned).
+
+fn status_reply(status: i16) -> global::DataReply {
+    global::DataReply {
+        ref_id: 0,
+        data: vec![global::DataInfo {
+            timestamp: now(),
+            result: global::DataType::StatusReply(global::StatusReply {
+                status,
+            }),
+        }],
+    }
+}
+
+fn scalar_reply(timestamp: f64, value: f64) -> global::DataReply {
+    global::DataReply {
+        ref_id: 0,
+        data: vec![global::DataInfo {
+            timestamp,
+            result: global::DataType::Scalar(global::Scalar {
+                scalar_value: value,
+            }),
+        }],
+    }
+}
+
+// A `StatusReply` (e.g. "device not found") must always be forwarded
+// to the client, even when its synthetic `now()` timestamp falls
+// before a future `start_time` cutoff -- it must never be silently
+// trimmed away like stale real data would be.
+#[test]
+fn test_trim_stale_live_data_forwards_status_reply_past_future_cutoff() {
+    let future_cutoff = now() + 3_600.0; // one hour in the future
+    let reply = Ok(status_reply(-3315));
+
+    let result = trim_stale_live_data(reply, future_cutoff);
+
+    let reply = result
+        .expect("a StatusReply must never be dropped by the stale filter")
+        .expect("a StatusReply is not a transport error");
+
+    assert_eq!(reply.data.len(), 1);
+    assert!(matches!(
+        reply.data[0].result,
+        global::DataType::StatusReply(global::StatusReply { status: -3315 })
+    ));
+}
+
+// Normal (non-status) data that genuinely predates the cutoff must
+// still be trimmed -- no regression on the happy path this filter
+// exists for.
+#[test]
+fn test_trim_stale_live_data_still_trims_stale_scalar_data() {
+    let cutoff = 100.0;
+    let reply = Ok(scalar_reply(50.0, 1.0));
+
+    let result = trim_stale_live_data(reply, cutoff);
+
+    assert!(result.is_none());
+}
+
+// Scalar data at or after the cutoff is forwarded unchanged.
+#[test]
+fn test_trim_stale_live_data_forwards_fresh_scalar_data() {
+    let cutoff = 100.0;
+    let reply = Ok(scalar_reply(150.0, 1.0));
+
+    let result = trim_stale_live_data(reply, cutoff);
+
+    let reply = result.unwrap().unwrap();
+    assert_eq!(reply.data.len(), 1);
+}
+
+// A transport-level error must always be forwarded immediately,
+// regardless of `start_time`.
+#[test]
+fn test_trim_stale_live_data_forwards_transport_error() {
+    let reply: DataReplyResult = Err(Error::new("boom"));
+
+    let result = trim_stale_live_data(reply, 100.0);
+
+    assert_eq!(result.unwrap().unwrap_err().message, "boom");
+}
+
+// -----------------------------------------------------------------------
+// is_epics_transport_failure
+//
+// Code-review finding: classifying EPICS 5xx/401/403 responses as
+// the "device not found" sentinel lets a genuine EPICS outage or bad
+// credential hide behind a successful-looking empty race result
+// whenever ACNET also comes back empty. These tests pin down the
+// exact status-code boundary `is_epics_transport_failure` must
+// enforce so that regression can't creep back in silently.
+
+#[test]
+fn test_is_epics_transport_failure_server_errors_are_failures() {
+    for code in [500u16, 502, 503, 599] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(
+            is_epics_transport_failure(status),
+            "HTTP {code} must be treated as a transport failure"
+        );
+    }
+}
+
+#[test]
+fn test_is_epics_transport_failure_auth_failures_are_failures() {
+    for code in [401u16, 403] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(
+            is_epics_transport_failure(status),
+            "HTTP {code} must be treated as a transport failure"
+        );
+    }
+}
+
+// A non-2xx status that is neither a server error nor an auth
+// failure (e.g. 404, the conventional "no such PV" response) must
+// still be classified as the "not found" sentinel, not a transport
+// failure -- this is the normal, successful "unknown device" path
+// this function must not disturb.
+#[test]
+fn test_is_epics_transport_failure_not_found_style_codes_are_not_failures() {
+    for code in [400u16, 404, 429] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(
+            !is_epics_transport_failure(status),
+            "HTTP {code} must NOT be treated as a transport failure"
+        );
+    }
+}
+
+// A successful status is never a transport failure (the function is
+// only ever called on the non-2xx path, but this guards the
+// boundary explicitly).
+#[test]
+fn test_is_epics_transport_failure_success_is_not_a_failure() {
+    assert!(!is_epics_transport_failure(reqwest::StatusCode::OK));
+}

@@ -1,4 +1,5 @@
-use super::{DataChannel, datachannel::BufferResult, global};
+use super::{DataChannel, DataReplyResult, data_channel::BufferResult, global};
+use async_graphql::Error;
 use futures::Stream;
 use futures_util::StreamExt;
 use std::{
@@ -17,15 +18,28 @@ use tracing::warn;
 //      incoming streams. This means the stream supplying live data should
 //      be polled and the data buffered until the archived data has been
 //      delivered.
+//
+// Either input stream can report a transport-level failure by yielding
+// an `Err`. Since that failure means the corresponding gRPC stream has
+// already closed on the server side, we forward the error to our caller
+// exactly once and then permanently stop polling *both* input streams --
+// there is no useful data left to merge, and continuing to poll a closed
+// stream is undefined behavior for many `Stream` implementations.
 
 pub struct DataMerge<SA, SL>
 where
-    SA: Stream<Item = global::DataReply> + Send + 'static + Unpin,
-    SL: Stream<Item = global::DataReply> + Send + 'static + Unpin,
+    SA: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    SL: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
 {
     archived: Option<SA>,
     live: Option<SL>,
     pending: HashMap<i32, (DataChannel, f64)>,
+
+    // Once a fatal error has been yielded, this is set so every
+    // subsequent poll immediately returns `Ready(None)` without
+    // touching `archived`/`live` (which have already been dropped)
+    // or re-running the pending-flush logic.
+    done: bool,
 }
 
 // Useful combinator that assembles the internal stream type.
@@ -35,24 +49,25 @@ where
 #[inline(never)]
 pub fn merge<SA, SL>(
     archived: Option<SA>, live: Option<SL>,
-) -> impl Stream<Item = global::DataReply> + Send + 'static + Unpin
+) -> impl Stream<Item = DataReplyResult> + Send + 'static + Unpin
 where
-    SA: Stream<Item = global::DataReply> + Send + 'static + Unpin,
-    SL: Stream<Item = global::DataReply> + Send + 'static + Unpin,
+    SA: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    SL: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
 {
     DataMerge::new(archived, live)
 }
 
 impl<SA, SL> DataMerge<SA, SL>
 where
-    SA: Stream<Item = global::DataReply> + Send + 'static + Unpin,
-    SL: Stream<Item = global::DataReply> + Send + 'static + Unpin,
+    SA: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    SL: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
 {
     pub fn new(archived: Option<SA>, live: Option<SL>) -> Self {
         DataMerge {
             archived,
             live,
             pending: HashMap::new(),
+            done: false,
         }
     }
 
@@ -107,26 +122,44 @@ where
         .flatten()
         .collect()
     }
+
+    // Terminates the merge permanently: drops both input streams (so
+    // they are never polled again) and marks `done` so every future
+    // poll short-circuits to `Ready(None)` without re-entering the
+    // pending-flush logic.
+    fn terminate(&mut self) {
+        self.archived = None;
+        self.live = None;
+        self.done = true;
+    }
 }
 
 impl<SA, SL> Stream for DataMerge<SA, SL>
 where
-    SA: Stream<Item = global::DataReply> + Send + 'static + Unpin,
-    SL: Stream<Item = global::DataReply> + Send + 'static + Unpin,
+    SA: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
+    SL: Stream<Item = DataReplyResult> + Send + 'static + Unpin,
 {
-    type Item = global::DataReply;
+    type Item = DataReplyResult;
 
     fn poll_next(
         mut self: Pin<&mut Self>, ctxt: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+
+        if this.done {
+            return Poll::Ready(None);
+        }
+
         loop {
             // See if there's any archive data to process. If so, pass it
             // through the associated data channel.
 
             if let Some(ref mut archived) = this.archived {
                 match archived.poll_next_unpin(ctxt) {
-                    Poll::Ready(Some(global::DataReply { ref_id, data })) => {
+                    Poll::Ready(Some(Ok(global::DataReply {
+                        ref_id,
+                        data,
+                    }))) => {
                         let (chan, latest) = this
                             .pending
                             .entry(ref_id)
@@ -138,13 +171,16 @@ where
                                 latest,
                             );
                             if !data.is_empty() {
-                                return Poll::Ready(Some(global::DataReply {
-                                    ref_id,
-                                    data,
-                                }));
+                                return Poll::Ready(Some(Ok(
+                                    global::DataReply { ref_id, data },
+                                )));
                             }
                         }
                         continue;
+                    }
+                    Poll::Ready(Some(Err(e))) => {
+                        this.terminate();
+                        return Poll::Ready(Some(Err(e)));
                     }
                     Poll::Ready(None) => this.archived = None,
                     Poll::Pending => (),
@@ -153,9 +189,10 @@ where
 
             if let Some(ref mut live) = this.live {
                 match live.poll_next_unpin(ctxt) {
-                    Poll::Ready(Some(global::DataReply { ref_id, data }))
-                        if !data.is_empty() =>
-                    {
+                    Poll::Ready(Some(Ok(global::DataReply {
+                        ref_id,
+                        data,
+                    }))) if !data.is_empty() => {
                         let (chan, latest) = this
                             .pending
                             .entry(ref_id)
@@ -171,22 +208,33 @@ where
                                     latest,
                                 );
                                 if !data.is_empty() {
-                                    return Poll::Ready(Some(
+                                    return Poll::Ready(Some(Ok(
                                         global::DataReply { ref_id, data },
-                                    ));
+                                    )));
                                 }
                             }
                             BufferResult::Overflow => {
-                                warn!("buffer overflow for ref_id {ref_id}");
-                                return Poll::Ready(None);
+                                let err = Error::new(format!(
+                                    "live data buffer overflowed for ref_id {ref_id}"
+                                ));
+
+                                warn!("{}", err.message);
+                                this.terminate();
+                                return Poll::Ready(Some(Err(err)));
                             }
                         }
                         continue;
                     }
-                    Poll::Ready(Some(global::DataReply { ref_id, .. })) => {
+                    Poll::Ready(Some(Ok(global::DataReply {
+                        ref_id, ..
+                    }))) => {
                         warn!(
                             "received empty live data packet for ref_id {ref_id}"
                         );
+                    }
+                    Poll::Ready(Some(Err(e))) => {
+                        this.terminate();
+                        return Poll::Ready(Some(Err(e)));
                     }
                     Poll::Ready(None) => this.live = None,
                     Poll::Pending => {}
@@ -206,14 +254,15 @@ where
                             &mut latest,
                         );
                         if !data.is_empty() {
-                            return Poll::Ready(Some(global::DataReply {
+                            return Poll::Ready(Some(Ok(global::DataReply {
                                 ref_id,
                                 data,
-                            }));
+                            })));
                         }
                     }
                     continue;
                 }
+                this.done = true;
                 return Poll::Ready(None);
             }
 
@@ -257,8 +306,8 @@ mod test {
     // filter_and_update_latest unit tests (white-box)
 
     type DM = DataMerge<
-        futures::stream::Empty<global::DataReply>,
-        futures::stream::Empty<global::DataReply>,
+        futures::stream::Empty<super::DataReplyResult>,
+        futures::stream::Empty<super::DataReplyResult>,
     >;
 
     fn filter(
@@ -378,8 +427,8 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         let mut s = super::merge(
-            None::<stream::Empty<global::DataReply>>,
-            None::<stream::Empty<global::DataReply>>,
+            None::<stream::Empty<super::DataReplyResult>>,
+            None::<stream::Empty<super::DataReplyResult>>,
         );
         assert!(s.next().await.is_none());
     }
@@ -390,24 +439,24 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         let archive_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(10.0), data_info(20.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(30.0)],
-            },
+            }),
         ];
         let mut s = super::merge(
             Some(stream::iter(archive_input)),
             None::<stream::Empty<_>>,
         );
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(10.0), data_info(20.0)]);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(30.0)]);
 
         assert!(s.next().await.is_none());
@@ -418,14 +467,14 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         let live_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(120.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(130.0)],
-            },
+            }),
         ];
         let mut s = super::merge(
             None::<stream::Empty<_>>,
@@ -433,14 +482,14 @@ mod test {
         );
 
         assert_eq!(
-            s.next().await.unwrap(),
+            s.next().await.unwrap().unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(120.0)],
             },
         );
         assert_eq!(
-            s.next().await.unwrap(),
+            s.next().await.unwrap().unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(130.0)],
@@ -454,24 +503,24 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         let archive_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(100.0), data_info(110.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![],
-            },
+            }),
         ];
         let live_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(120.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(130.0)],
-            },
+            }),
         ];
         let mut s = super::merge(
             Some(stream::iter(archive_input)),
@@ -479,21 +528,21 @@ mod test {
         );
 
         assert_eq!(
-            s.next().await.unwrap(),
+            s.next().await.unwrap().unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(100.0), data_info(110.0)],
             },
         );
         assert_eq!(
-            s.next().await.unwrap(),
+            s.next().await.unwrap().unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(120.0)],
             },
         );
         assert_eq!(
-            s.next().await.unwrap(),
+            s.next().await.unwrap().unwrap(),
             global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(130.0)],
@@ -511,24 +560,24 @@ mod test {
         // Archive: one data packet then the sentinel.
         // Live: two packets that arrive "concurrently" with the archive.
         let archive_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(10.0), data_info(20.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![], // sentinel
-            },
+            }),
         ];
         let live_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(30.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(40.0)],
-            },
+            }),
         ];
         let mut s = super::merge(
             Some(stream::iter(archive_input)),
@@ -536,7 +585,7 @@ mod test {
         );
 
         // Archive data comes first.
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(10.0), data_info(20.0)]);
 
         // After the sentinel the buffered live data is released.
@@ -544,7 +593,7 @@ mod test {
         // depending on how many poll cycles occur; collect all remaining items.
         let mut all_data: Vec<global::DataInfo> = vec![];
         while let Some(r) = s.next().await {
-            all_data.extend(r.data);
+            all_data.extend(r.unwrap().data);
         }
         assert_eq!(all_data, vec![data_info(30.0), data_info(40.0)]);
     }
@@ -557,29 +606,29 @@ mod test {
 
         // Archive ends at 110.0; live sends 110.0 (duplicate) and 120.0 (new).
         let archive_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(100.0), data_info(110.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![], // sentinel
-            },
+            }),
         ];
-        let live_input = [global::DataReply {
+        let live_input = [Ok(global::DataReply {
             ref_id: 0,
             data: vec![data_info(110.0), data_info(120.0)],
-        }];
+        })];
         let mut s = super::merge(
             Some(stream::iter(archive_input)),
             Some(stream::iter(live_input)),
         );
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(100.0), data_info(110.0)]);
 
         // 110.0 must be filtered; only 120.0 survives.
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(120.0)]);
 
         assert!(s.next().await.is_none());
@@ -590,28 +639,28 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         let archive_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(100.0), data_info(110.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 1,
                 data: vec![data_info(200.0), data_info(210.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![], // End archive for 0
-            },
+            }),
         ];
         let live_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(110.0), data_info(120.0)], // 110 is dupe
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 1,
                 data: vec![data_info(210.0), data_info(220.0)], // 210 is dupe
-            },
+            }),
         ];
 
         let mut s = super::merge(
@@ -620,16 +669,16 @@ mod test {
         );
 
         // Expect archive data for ref 0 and 1
-        assert_eq!(s.next().await.unwrap().ref_id, 0);
-        assert_eq!(s.next().await.unwrap().ref_id, 1);
+        assert_eq!(s.next().await.unwrap().unwrap().ref_id, 0);
+        assert_eq!(s.next().await.unwrap().unwrap().ref_id, 1);
 
         // Live ref 0 should have 110 filtered out
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 0);
         assert_eq!(r.data, vec![data_info(120.0)]);
 
         // Live ref 1 should have 210 filtered out
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 1);
         assert_eq!(r.data, vec![data_info(220.0)]);
 
@@ -642,33 +691,33 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         let archive_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(1.0), data_info(2.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 1,
                 data: vec![data_info(10.0), data_info(20.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(3.0)],
-            },
+            }),
         ];
         let mut s = super::merge(
             Some(stream::iter(archive_input)),
             None::<stream::Empty<_>>,
         );
 
-        let r0a = s.next().await.unwrap();
+        let r0a = s.next().await.unwrap().unwrap();
         assert_eq!(r0a.ref_id, 0);
         assert_eq!(r0a.data, vec![data_info(1.0), data_info(2.0)]);
 
-        let r1 = s.next().await.unwrap();
+        let r1 = s.next().await.unwrap().unwrap();
         assert_eq!(r1.ref_id, 1);
         assert_eq!(r1.data, vec![data_info(10.0), data_info(20.0)]);
 
-        let r0b = s.next().await.unwrap();
+        let r0b = s.next().await.unwrap().unwrap();
         assert_eq!(r0b.ref_id, 0);
         assert_eq!(r0b.data, vec![data_info(3.0)]);
 
@@ -681,41 +730,41 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         let live_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(1.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 1,
                 data: vec![data_info(10.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(2.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 1,
                 data: vec![data_info(20.0)],
-            },
+            }),
         ];
         let mut s = super::merge(
             None::<stream::Empty<_>>,
             Some(stream::iter(live_input)),
         );
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 0);
         assert_eq!(r.data, vec![data_info(1.0)]);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 1);
         assert_eq!(r.data, vec![data_info(10.0)]);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 0);
         assert_eq!(r.data, vec![data_info(2.0)]);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 1);
         assert_eq!(r.data, vec![data_info(20.0)]);
 
@@ -736,14 +785,14 @@ mod test {
         // less than 1000.0 and would be filtered if the watermark were
         // incorrectly advanced).
         let live_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![warn_status_info(1000.0)], // synthetic "now()" timestamp
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(120.0)], // real hardware timestamp
-            },
+            }),
         ];
 
         let mut s = super::merge(
@@ -752,12 +801,12 @@ mod test {
         );
 
         // The status reply must come through.
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 0);
         assert_eq!(r.data, vec![warn_status_info(1000.0)]);
 
         // The real data must NOT be swallowed by the watermark.
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.ref_id, 0);
         assert_eq!(r.data, vec![data_info(120.0)]);
 
@@ -769,14 +818,14 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         let archive_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(100.0), data_info(110.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(105.0), data_info(115.0)], // 105 should be filtered
-            },
+            }),
         ];
 
         let mut s = super::merge(
@@ -784,9 +833,9 @@ mod test {
             None::<stream::Empty<_>>,
         );
 
-        assert_eq!(s.next().await.unwrap().data.len(), 2);
+        assert_eq!(s.next().await.unwrap().unwrap().data.len(), 2);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(115.0)]);
         assert!(s.next().await.is_none());
     }
@@ -799,36 +848,36 @@ mod test {
 
         // Archive establishes watermark at 200.0; live sends stale data.
         let archive_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(100.0), data_info(200.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![], // sentinel
-            },
+            }),
         ];
         let live_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 // All of these are at or below the watermark of 200.0.
                 data: vec![data_info(150.0), data_info(200.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(300.0)], // this one is new
-            },
+            }),
         ];
         let mut s = super::merge(
             Some(stream::iter(archive_input)),
             Some(stream::iter(live_input)),
         );
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(100.0), data_info(200.0)]);
 
         // The stale live packet must be silently dropped; only 300.0 arrives.
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(300.0)]);
 
         assert!(s.next().await.is_none());
@@ -865,25 +914,127 @@ mod test {
         use futures::stream::{self, StreamExt};
 
         let archive_input = [
-            global::DataReply {
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(5.0)],
-            },
-            global::DataReply {
+            }),
+            Ok(global::DataReply {
                 ref_id: 0,
                 data: vec![data_info(10.0)],
-            },
+            }),
         ];
         let mut s = super::merge(
             Some(stream::iter(archive_input)),
             None::<stream::Empty<_>>,
         );
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(5.0)]);
 
-        let r = s.next().await.unwrap();
+        let r = s.next().await.unwrap().unwrap();
         assert_eq!(r.data, vec![data_info(10.0)]);
+
+        assert!(s.next().await.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Error-propagation / resource-leak tests
+
+    // An `Err` from the archive stream is forwarded immediately and the
+    // merge stream closes afterward -- the live stream must never be
+    // polled again.
+    #[tokio::test]
+    async fn test_archive_error_is_forwarded_and_closes_stream() {
+        use futures::stream::{self, StreamExt};
+
+        let archive_input = vec![
+            Ok(global::DataReply {
+                ref_id: 0,
+                data: vec![data_info(1.0)],
+            }),
+            Err(async_graphql::Error::new("archive transport failed")),
+        ];
+        let mut s = super::merge(
+            Some(stream::iter(archive_input)),
+            None::<stream::Empty<_>>,
+        );
+
+        let r = s.next().await.unwrap().unwrap();
+        assert_eq!(r.data, vec![data_info(1.0)]);
+
+        let err = s.next().await.unwrap().unwrap_err();
+        assert_eq!(err.message, "archive transport failed");
+
+        // Stream must be closed for good -- no silent resurrection.
+        assert!(s.next().await.is_none());
+        assert!(s.next().await.is_none());
+    }
+
+    // An `Err` from the live stream is forwarded immediately, even while
+    // archive data is still buffered/pending.
+    #[tokio::test]
+    async fn test_live_error_is_forwarded_and_closes_stream() {
+        use futures::stream::{self, StreamExt};
+
+        let archive_input = vec![Ok(global::DataReply {
+            ref_id: 0,
+            data: vec![data_info(1.0), data_info(2.0)],
+        })];
+        let live_input =
+            vec![Err(async_graphql::Error::new("live transport failed"))];
+
+        let mut s = super::merge(
+            Some(stream::iter(archive_input)),
+            Some(stream::iter(live_input)),
+        );
+
+        let r = s.next().await.unwrap().unwrap();
+        assert_eq!(r.data, vec![data_info(1.0), data_info(2.0)]);
+
+        let err = s.next().await.unwrap().unwrap_err();
+        assert_eq!(err.message, "live transport failed");
+
+        assert!(s.next().await.is_none());
+    }
+
+    // A buffer overflow in the live channel must now surface as an `Err`
+    // (not a silent `None`) and close the stream for good.
+    #[tokio::test]
+    async fn test_live_buffer_overflow_surfaces_as_error() {
+        use futures::stream::{self, StreamExt};
+
+        // The archive stream must stay genuinely open (never resolve
+        // to `Poll::Ready(None)`) for the live channel to remain in
+        // Buffering mode -- `DataMerge` treats "archive is None" as a
+        // stream-wide signal that bypasses buffering/overflow checks
+        // entirely for every channel, not just a per-ref_id sentinel.
+        // `stream::pending()` models an archive gRPC call that simply
+        // hasn't produced anything yet.
+        //
+        // The first live packet fills the buffer to exactly 1000 (the
+        // cap); the second packet's 1 extra item pushes it over, since
+        // `DataChannel::process_live_data` only enforces the cap when
+        // appending to an already-populated buffer.
+        let first_packet: Vec<global::DataInfo> =
+            (0..1000).map(|i| data_info(i as f64)).collect();
+        let live_input = vec![
+            Ok(global::DataReply {
+                ref_id: 0,
+                data: first_packet,
+            }),
+            Ok(global::DataReply {
+                ref_id: 0,
+                data: vec![data_info(9999.0)],
+            }),
+        ];
+
+        let mut s = super::merge(
+            Some(stream::pending::<super::DataReplyResult>()),
+            Some(stream::iter(live_input)),
+        );
+
+        let err = s.next().await.unwrap().unwrap_err();
+        assert!(err.message.contains("overflow"), "{}", err.message);
 
         assert!(s.next().await.is_none());
     }
