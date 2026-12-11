@@ -94,6 +94,48 @@ impl From<proto::SubscribeAutotuneEventResponse> for AutotuneEventUpdate {
     }
 }
 
+/// One selectable configuration file.
+#[derive(SimpleObject, Debug, Eq, PartialEq)]
+pub struct ConfigurationFile {
+    /// Positive number used to select this configuration.
+    pub configuration_number: i32,
+    /// File basename for display, not a server-local path.
+    pub filename: String,
+}
+
+impl From<proto::ConfigurationFileMetadata> for ConfigurationFile {
+    fn from(file: proto::ConfigurationFileMetadata) -> Self {
+        Self {
+            configuration_number: file.configuration_number,
+            filename: file.filename,
+        }
+    }
+}
+
+/// The selectable configurations and the active one.
+#[derive(SimpleObject, Debug, Eq, PartialEq)]
+pub struct ConfigurationState {
+    /// All selectable configurations, in upstream order.
+    pub available_configurations: Vec<ConfigurationFile>,
+    /// The active configuration, or `null` when none is loaded.
+    pub active_configuration: Option<ConfigurationFile>,
+}
+
+impl From<proto::ConfigurationState> for ConfigurationState {
+    fn from(state: proto::ConfigurationState) -> Self {
+        Self {
+            available_configurations: state
+                .available_configurations
+                .into_iter()
+                .map(ConfigurationFile::from)
+                .collect(),
+            active_configuration: state
+                .active_configuration
+                .map(ConfigurationFile::from),
+        }
+    }
+}
+
 /// Quality of one BPM reading. Unrecognized numbers map to UNKNOWN.
 pub use proto::ReadingQuality;
 

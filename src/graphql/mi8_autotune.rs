@@ -24,7 +24,10 @@ use crate::{
 };
 
 mod types;
-use types::{ArmedState, AutotuneEventUpdate, BpmReading, OperatingMode};
+use types::{
+    ArmedState, AutotuneEventUpdate, BpmReading, ConfigurationState,
+    OperatingMode,
+};
 
 /// A boxed upstream stream whose items can fail with a gRPC status.
 pub type StatusStream<T> = BoxStream<'static, std::result::Result<T, Status>>;
@@ -35,6 +38,10 @@ pub trait Mi8AutotuneApi: Send + Sync {
     async fn list_bpms(
         &self, config: &GrpcConfig, token: ForwardedToken,
     ) -> std::result::Result<ListBpmsResponse, Status>;
+
+    async fn get_configuration_state(
+        &self, config: &GrpcConfig, token: ForwardedToken,
+    ) -> std::result::Result<proto::ConfigurationState, Status>;
 
     async fn set_armed_state(
         &self, config: &GrpcConfig, token: ForwardedToken,
@@ -71,6 +78,12 @@ impl Mi8AutotuneApi for GrpcMi8AutotuneApi {
         &self, config: &GrpcConfig, token: ForwardedToken,
     ) -> std::result::Result<ListBpmsResponse, Status> {
         mi8_autotune::list_bpms(config, token).await
+    }
+
+    async fn get_configuration_state(
+        &self, config: &GrpcConfig, token: ForwardedToken,
+    ) -> std::result::Result<proto::ConfigurationState, Status> {
+        mi8_autotune::get_configuration_state(config, token).await
     }
 
     async fn set_armed_state(
@@ -137,6 +150,21 @@ impl Mi8AutotuneQueries {
             .map_err(handle_graphql_error)?;
 
         Ok(response.bpms)
+    }
+
+    /// Returns the selectable configurations and the active one.
+    async fn configuration_state(
+        &self, ctx: &Context<'_>,
+    ) -> Result<ConfigurationState> {
+        let config = ctx.data::<Arc<ExtapiGlobalConfig>>()?;
+        let upstream = config.mi8_autotune.require()?;
+        let state = ctx
+            .data::<Arc<dyn Mi8AutotuneApi>>()?
+            .get_configuration_state(upstream, forwarded_token(ctx))
+            .await
+            .map_err(handle_graphql_error)?;
+
+        Ok(state.into())
     }
 }
 

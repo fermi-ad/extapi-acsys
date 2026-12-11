@@ -18,6 +18,8 @@ use crate::{
 
 struct FakeApi {
     response: std::result::Result<ListBpmsResponse, Status>,
+    configuration_response:
+        Mutex<std::result::Result<proto::ConfigurationState, Status>>,
     calls: Mutex<Vec<(String, String)>>,
     mutation_response: Mutex<std::result::Result<Empty, Status>>,
     mutations: Mutex<Vec<(&'static str, i32)>>,
@@ -54,6 +56,9 @@ impl FakeApi {
     fn new(response: std::result::Result<ListBpmsResponse, Status>) -> Self {
         Self {
             response,
+            configuration_response: Mutex::new(Ok(
+                proto::ConfigurationState::default(),
+            )),
             calls: Mutex::new(Vec::new()),
             mutation_response: Mutex::new(Ok(Empty {})),
             mutations: Mutex::new(Vec::new()),
@@ -75,6 +80,16 @@ impl Mi8AutotuneApi for FakeApi {
             .unwrap()
             .push((config.host_addr.clone(), token.get_token().unwrap()));
         self.response.clone()
+    }
+
+    async fn get_configuration_state(
+        &self, config: &GrpcConfig, token: ForwardedToken,
+    ) -> std::result::Result<proto::ConfigurationState, Status> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((config.host_addr.clone(), token.get_token().unwrap()));
+        self.configuration_response.lock().unwrap().clone()
     }
 
     async fn set_armed_state(
@@ -292,6 +307,15 @@ fn schema_exposes_mutations_with_non_null_bpms_and_subscriptions() {
     let sdl = schema(config(), api).sdl();
 
     assert!(sdl.contains("bpms: [String!]!"), "{sdl}");
+    for field in [
+        "configurationState: ConfigurationState!",
+        "availableConfigurations: [ConfigurationFile!]!",
+        "activeConfiguration: ConfigurationFile\n",
+        "configurationNumber: Int!",
+        "filename: String!",
+    ] {
+        assert!(sdl.contains(field), "{sdl}");
+    }
     assert!(sdl.contains("mutation: Mi8AutotuneMutations"), "{sdl}");
     assert!(
         sdl.contains("setArmedState(armedState: ArmedState!): ArmedState!"),
@@ -466,6 +490,158 @@ fn bpm_reading_exposes_numeric_value_only_for_valid_quality() {
             None
         );
     }
+}
+
+fn configuration_file(
+    number: i32, filename: &str,
+) -> proto::ConfigurationFileMetadata {
+    proto::ConfigurationFileMetadata {
+        configuration_number: number,
+        filename: filename.to_owned(),
+    }
+}
+
+const CONFIGURATION_QUERY: &str = "{ configurationState { \
+     availableConfigurations { configurationNumber filename } \
+     activeConfiguration { configurationNumber filename } } }";
+
+#[tokio::test]
+async fn configuration_state_maps_available_in_order_and_active() {
+    let api = empty_api();
+    *api.configuration_response.lock().unwrap() =
+        Ok(proto::ConfigurationState {
+            available_configurations: vec![
+                configuration_file(96, "file96.json"),
+                configuration_file(94, "file94.json"),
+            ],
+            active_configuration: Some(configuration_file(94, "file94.json")),
+        });
+    let response = schema(config(), api.clone())
+        .execute(CONFIGURATION_QUERY)
+        .await;
+
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data,
+        value!({"configurationState": {
+            "availableConfigurations": [
+                {"configurationNumber": 96, "filename": "file96.json"},
+                {"configurationNumber": 94, "filename": "file94.json"},
+            ],
+            "activeConfiguration":
+                {"configurationNumber": 94, "filename": "file94.json"},
+        }})
+    );
+    assert_eq!(api.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn configuration_state_reports_null_when_nothing_is_active() {
+    let api = empty_api();
+    *api.configuration_response.lock().unwrap() =
+        Ok(proto::ConfigurationState {
+            available_configurations: vec![configuration_file(
+                95,
+                "file95.json",
+            )],
+            active_configuration: None,
+        });
+    let response = schema(config(), api).execute(CONFIGURATION_QUERY).await;
+
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data,
+        value!({"configurationState": {
+            "availableConfigurations": [
+                {"configurationNumber": 95, "filename": "file95.json"},
+            ],
+            "activeConfiguration": null,
+        }})
+    );
+}
+
+#[tokio::test]
+async fn configuration_state_disabled_does_not_call_upstream() {
+    let api = empty_api();
+    let mut config = config();
+    config.mi8_autotune =
+        Upstream::disabled("MI8 Autotune", ["MI8_AUTOTUNE_GRPC_HOST"]);
+    let response = schema(config, api.clone())
+        .execute(CONFIGURATION_QUERY)
+        .await;
+
+    assert_eq!(response.errors.len(), 1);
+    assert_eq!(
+        response.errors[0].extensions.as_ref().unwrap().get("code"),
+        Some(&value!("FEATURE_DISABLED")),
+    );
+    assert!(api.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn configuration_state_upstream_errors_are_safe() {
+    for status in [
+        Status::internal("private upstream details and token=secret"),
+        Status::unauthenticated("private authentication details"),
+        Status::unavailable("private upstream hostname"),
+    ] {
+        let api = empty_api();
+        *api.configuration_response.lock().unwrap() = Err(status);
+        let response = schema(config(), api).execute(CONFIGURATION_QUERY).await;
+
+        assert_eq!(response.errors.len(), 1);
+        let message = &response.errors[0].message;
+        let id = message
+            .strip_prefix(
+                "Error encountered. See server logs for details. (Error ID: ",
+            )
+            .and_then(|message| message.strip_suffix(')'))
+            .expect("safe error message with an error ID");
+        assert!(uuid::Uuid::parse_str(id).is_ok());
+        assert!(!message.contains("private"));
+        assert!(!message.contains("secret"));
+        assert_eq!(response.data, value!(null));
+    }
+}
+
+#[tokio::test]
+async fn configuration_state_forwards_the_callers_token_and_config() {
+    let api = empty_api();
+    let site = crate::graphql::create_mi8_autotune_router_with_api(
+        Arc::new(config()),
+        api.clone(),
+    );
+    let body =
+        serde_json::to_string(&json!({"query": CONFIGURATION_QUERY})).unwrap();
+
+    for token in [Some("first-caller-token"), None] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/mi8-autotune")
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            request =
+                request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = site
+            .clone()
+            .call(request.body(Body::from(body.clone())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let calls = api.calls.lock().unwrap();
+    assert_eq!(
+        *calls,
+        [
+            (
+                "http://mi8-autotune.test:50051".to_owned(),
+                "first-caller-token".to_owned()
+            ),
+            ("http://mi8-autotune.test:50051".to_owned(), String::new()),
+        ]
+    );
 }
 
 fn empty_api() -> Arc<FakeApi> {
