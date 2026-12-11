@@ -12,27 +12,30 @@
 //     use for "device exists, no data in this range". A normal,
 //     successful outcome.
 //
-//   - **NotFound**: a single `StatusReply` item whose `status` equals
-//     the `NOT_FOUND` const generic parameter -- ACNET's "unknown
-//     device" code (-3315), which `epics_archived_data` also
-//     synthesizes for a non-2xx HTTP response, so this combinator
-//     stays agnostic to which archiver produced it.
+//   - **Status**: a single `StatusReply` item. DPM reports every
+//     device-level condition this way -- "unknown device" (-3315,
+//     which `epics_archived_data` also synthesizes for a non-2xx HTTP
+//     response), "no archived data" (-3312), PEND, etc. A status is
+//     *not* data: it says nothing about what the other archiver
+//     holds, so it merely settles its side, exactly like Empty.
 //
 // Any other non-empty item is real data: a "win". The losing side's
 // stream is dropped immediately, and every later item is forwarded
-// from the winner unmodified.
+// from the winner unmodified. In particular, an ACNET status must
+// never beat EPICS data -- the device may well be archived only in
+// EPICS, in which case ACNET answers with a failure status.
 //
-// ACNET is the sole authority on whether a device exists (EPICS
+// ACNET is the sole authority on device-level conditions (EPICS
 // answers `200 OK`/empty for any PV it doesn't recognize, so it can
-// never meaningfully disagree). If ACNET settles to `NotFound`
-// without winning, the race forwards one synthetic `StatusReply`
-// carrying `NOT_FOUND` and closes, regardless of EPICS's outcome --
-// this is ordinary data, not an `Err`, matching how DPM itself
-// reports "not found" (see `reading_to_reply`) and how the GraphQL
-// `StatusReply` union expects to see it. Any other combination means
-// the device is valid: the race ends with one final empty-`data`
-// `DataReply` (as `ArchiveStream` does) and closes. See
-// `resolve_race` for the exact rule.
+// never meaningfully disagree). If ACNET settles to a `Status`
+// without EPICS winning, the race forwards that one `StatusReply` and
+// closes, regardless of EPICS's outcome -- this is ordinary data, not
+// an `Err`, matching how DPM itself reports it (see
+// `reading_to_reply`) and how the GraphQL `StatusReply` union expects
+// to see it. Any other combination means the device is valid: the
+// race ends with one final empty-`data` `DataReply` (as
+// `ArchiveStream` does) and closes. See `resolve_race` for the exact
+// rule.
 //
 // A `Win` always beats an `Err` from the other side, even one seen in
 // the same poll -- real data makes the other side's connectivity
@@ -48,11 +51,10 @@
 // struct), and `mem::replace` advances `self` wholesale so invalid
 // field combinations are unrepresentable.
 //
-// `NOT_FOUND` is a `const` generic parameter rather than a plain
-// field since every real caller races against the same code
-// (`ACNET_DEVICE_NOT_FOUND_STATUS`) -- threading a runtime value
-// through every variant and `classify` call would be ceremony for
-// what's already a compile-time constant one layer up.
+// `NOT_FOUND` names the "unknown device" code callers race against
+// (`ACNET_DEVICE_NOT_FOUND_STATUS`). Status codes are now forwarded
+// verbatim, so the race itself no longer needs to single it out; it
+// remains a parameter only to keep the public signature stable.
 
 use super::{DataReplyResult, global};
 use async_graphql::Error;
@@ -66,7 +68,8 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Outcome {
-    NotFound,
+    // A single `StatusReply` carrying this code.
+    Status(i16),
     Empty,
 }
 
@@ -135,31 +138,25 @@ enum Classified {
     Error(Error),
 }
 
-fn classify<const NOT_FOUND: i16, S>(
-    stream: &mut S, ctxt: &mut Context<'_>,
-) -> Classified
+fn classify<S>(stream: &mut S, ctxt: &mut Context<'_>) -> Classified
 where
     S: Stream<Item = DataReplyResult> + Unpin,
 {
     match stream.poll_next_unpin(ctxt) {
         Poll::Ready(Some(Err(e))) => Classified::Error(e),
-        Poll::Ready(Some(Ok(reply))) => {
-            if reply.data.is_empty() {
-                Classified::Resolved(Outcome::Empty)
-            } else if matches!(
-                reply.data.as_slice(),
-                [global::DataInfo {
-                    result: global::DataType::StatusReply(
-                        global::StatusReply { status }
-                    ),
+        Poll::Ready(Some(Ok(reply))) => match reply.data.as_slice() {
+            [] => Classified::Resolved(Outcome::Empty),
+            [
+                global::DataInfo {
+                    result:
+                        global::DataType::StatusReply(global::StatusReply {
+                            status,
+                        }),
                     ..
-                }] if *status == NOT_FOUND
-            ) {
-                Classified::Resolved(Outcome::NotFound)
-            } else {
-                Classified::Win(Ok(reply))
-            }
-        }
+                },
+            ] => Classified::Resolved(Outcome::Status(*status)),
+            _ => Classified::Win(Ok(reply)),
+        },
         // A natural close with no sentinel at all (e.g. the EPICS
         // archiver returned a 2xx response with zero data points) is
         // just as valid a "no data in range" result as an explicit
@@ -199,32 +196,31 @@ fn combine_errors(epics: Option<Error>, acnet: Option<Error>) -> Error {
 }
 
 // Both sides have now settled without either winning. ACNET alone
-// decides whether the device exists (see the module doc comment);
+// decides the device-level verdict (see the module doc comment);
 // `epics`'s outcome is kept as a parameter only so callers don't need
 // special-casing at each of the three call sites below.
 //
-// If ACNET settled to `NotFound`, forward a single synthetic
-// `StatusReply` carrying `not_found` and close -- ordinary data, not
-// an `Err` (see the module doc comment). Otherwise the device is
-// valid: emit one final empty-`data` `DataReply` rather than simply
-// closing, matching `ArchiveStream`'s own empty-array sentinel (see
-// `empty_reply` for why a bare close isn't enough).
+// If ACNET settled to a `Status`, forward that single `StatusReply`
+// and close -- ordinary data, not an `Err` (see the module doc
+// comment). Otherwise the device is valid: emit one final
+// empty-`data` `DataReply` rather than simply closing, matching
+// `ArchiveStream`'s own empty-array sentinel (see `empty_reply` for
+// why a bare close isn't enough).
 fn resolve_race(
-    _epics: Outcome, acnet: Outcome, not_found: i16,
+    _epics: Outcome, acnet: Outcome,
 ) -> Poll<Option<DataReplyResult>> {
-    if acnet == Outcome::NotFound {
-        Poll::Ready(Some(Ok(global::DataReply {
+    Poll::Ready(Some(match acnet {
+        Outcome::Status(status) => Ok(global::DataReply {
             ref_id: 0,
             data: vec![global::DataInfo {
                 timestamp: 0.0,
                 result: global::DataType::StatusReply(global::StatusReply {
-                    status: not_found,
+                    status,
                 }),
             }],
-        })))
-    } else {
-        Poll::Ready(Some(empty_reply()))
-    }
+        }),
+        Outcome::Empty => empty_reply(),
+    }))
 }
 
 impl<const NOT_FOUND: i16, SE, SA> Stream for ArchiveRace<NOT_FOUND, SE, SA>
@@ -269,10 +265,8 @@ where
             ArchiveRace::Both {
                 mut epics,
                 mut acnet,
-            } => match (
-                classify::<NOT_FOUND, _>(&mut epics, ctxt),
-                classify::<NOT_FOUND, _>(&mut acnet, ctxt),
-            ) {
+            } => match (classify(&mut epics, ctxt), classify(&mut acnet, ctxt))
+            {
                 // A win always takes absolute priority, even over an
                 // error from the other side observed in this same
                 // poll: real data from one archiver makes a
@@ -309,7 +303,7 @@ where
                 }
 
                 (Classified::Resolved(e), Classified::Resolved(a)) => {
-                    resolve_race(e, a, NOT_FOUND)
+                    resolve_race(e, a)
                 }
                 (Classified::Resolved(outcome), Classified::Pending) => {
                     *this = ArchiveRace::EpicsSettled { outcome, acnet };
@@ -326,7 +320,7 @@ where
             },
 
             ArchiveRace::EpicsSettled { outcome, mut acnet } => {
-                match classify::<NOT_FOUND, _>(&mut acnet, ctxt) {
+                match classify(&mut acnet, ctxt) {
                     Classified::Win(item) => {
                         *this = ArchiveRace::Won(Either::Right(acnet), false);
                         Poll::Ready(Some(item))
@@ -337,7 +331,7 @@ where
                         Poll::Ready(Some(Err(combine_errors(None, Some(a)))))
                     }
                     Classified::Resolved(a_outcome) => {
-                        resolve_race(outcome, a_outcome, NOT_FOUND)
+                        resolve_race(outcome, a_outcome)
                     }
                     Classified::Pending => {
                         *this = ArchiveRace::EpicsSettled { outcome, acnet };
@@ -347,7 +341,7 @@ where
             }
 
             ArchiveRace::AcnetSettled { mut epics, outcome } => {
-                match classify::<NOT_FOUND, _>(&mut epics, ctxt) {
+                match classify(&mut epics, ctxt) {
                     Classified::Win(item) => {
                         *this = ArchiveRace::Won(Either::Left(epics), false);
                         Poll::Ready(Some(item))
@@ -356,7 +350,7 @@ where
                         Poll::Ready(Some(Err(combine_errors(Some(e), None))))
                     }
                     Classified::Resolved(e_outcome) => {
-                        resolve_race(e_outcome, outcome, NOT_FOUND)
+                        resolve_race(e_outcome, outcome)
                     }
                     Classified::Pending => {
                         *this = ArchiveRace::AcnetSettled { epics, outcome };
@@ -366,7 +360,7 @@ where
             }
 
             ArchiveRace::EpicsErrored { error, mut acnet } => {
-                match classify::<NOT_FOUND, _>(&mut acnet, ctxt) {
+                match classify(&mut acnet, ctxt) {
                     // ACNET wins even though EPICS already errored --
                     // the held-onto error is simply discarded.
                     Classified::Win(item) => {
@@ -391,7 +385,7 @@ where
             }
 
             ArchiveRace::AcnetErrored { mut epics, error } => {
-                match classify::<NOT_FOUND, _>(&mut epics, ctxt) {
+                match classify(&mut epics, ctxt) {
                     Classified::Win(item) => {
                         *this = ArchiveRace::Won(Either::Left(epics), false);
                         Poll::Ready(Some(item))
@@ -662,26 +656,73 @@ mod test {
         assert!(s.next().await.is_none());
     }
 
+    // Regression test (bug report): ACNET answers a device that is
+    // archived in EPICS with a failure status (-3312). That status
+    // used to count as a "win", dropping the EPICS side and sending
+    // the error to the client even though EPICS had the data. A
+    // status is *not* data: it only settles ACNET's side, leaving
+    // EPICS free to win.
     #[tokio::test]
-    async fn test_other_status_code_is_treated_as_a_win_not_not_found() {
-        // Any status code other than the "unknown device" sentinel
-        // is still real, meaningful data (e.g. a PEND/fail status)
-        // and must be forwarded as a win -- unchanged from the
-        // pre-race behavior of `ArchiveStream`.
-        let acnet = stream::iter(vec![status(42)]);
-        let epics = stream::pending::<archive_race::DataReplyResult>();
+    async fn test_acnet_status_does_not_beat_epics_data() {
+        const ACNET_FAILURE: i16 = -3312;
+
+        // ACNET settles first (EPICS isn't ready yet), then EPICS
+        // delivers its archived data.
+        let acnet = stream::iter(vec![status(ACNET_FAILURE)]);
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<archive_race::DataReplyResult>(2);
+        let epics = ReceiverStream::new(rx);
         let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
 
-        let item = s.next().await.unwrap().unwrap();
+        assert!(poll!(s.next()).is_pending());
+
+        tx.send(ok(1.0)).await.unwrap();
+        tx.send(ok(2.0)).await.unwrap();
+        drop(tx);
+
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(2.0)]);
+        assert!(s.next().await.unwrap().unwrap().data.is_empty());
+        assert!(s.next().await.is_none());
+    }
+
+    // Same as above, but both sides answer in the very same poll.
+    #[tokio::test]
+    async fn test_acnet_status_does_not_beat_epics_data_in_the_same_poll() {
+        let epics = stream::iter(vec![ok(1.0)]);
+        let acnet = stream::iter(vec![status(-3312)]);
+        let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
+
+        assert_eq!(s.next().await.unwrap().unwrap().data, vec![data_info(1.0)]);
+        assert!(s.next().await.unwrap().unwrap().data.is_empty());
+        assert!(s.next().await.is_none());
+    }
+
+    // If EPICS has nothing either, ACNET's status is the only
+    // information available, so it is still forwarded (as in-band
+    // data, like DPM reports it) rather than lost.
+    #[tokio::test]
+    async fn test_acnet_status_is_forwarded_when_epics_has_no_data() {
+        let epics = stream::iter(vec![empty()]);
+        let acnet = stream::iter(vec![status(42)]);
+        let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
+
         assert_eq!(
-            item.data,
-            vec![global::DataInfo {
-                timestamp: 0.0,
-                result: global::DataType::StatusReply(global::StatusReply {
-                    status: 42,
-                }),
-            }]
+            s.next().await.unwrap().unwrap().data,
+            vec![status_info(42)]
         );
+        assert!(s.next().await.is_none());
+    }
+
+    // ACNET's status doesn't settle the race while EPICS is still
+    // in flight.
+    #[tokio::test]
+    async fn test_acnet_status_waits_for_epics() {
+        let epics = stream::pending::<archive_race::DataReplyResult>();
+        let acnet = stream::iter(vec![status(42)]);
+        let mut s = race_archives::<NOT_FOUND, _, _>(epics, acnet);
+
+        assert!(poll!(s.next()).is_pending());
     }
 
     // -----------------------------------------------------------------------
