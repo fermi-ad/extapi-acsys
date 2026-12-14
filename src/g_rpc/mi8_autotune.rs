@@ -14,9 +14,9 @@ use crate::{
             google::protobuf::Empty,
             services::mi8_autotune::v1::{
                 BpmReading, ConfigurationState, ListBpmsResponse,
-                SetArmedStateRequest, SetOperatingModeRequest,
-                SubscribeArmedStateResponse, SubscribeAutotuneEventResponse,
-                SubscribeOperatingModeResponse,
+                SelectConfigurationRequest, SetArmedStateRequest,
+                SetOperatingModeRequest, SubscribeArmedStateResponse,
+                SubscribeAutotuneEventResponse, SubscribeOperatingModeResponse,
                 autotune_service_client::AutotuneServiceClient,
             },
         },
@@ -52,6 +52,20 @@ pub async fn get_configuration_state(
 
     client
         .get_configuration_state(Empty {})
+        .await
+        .map(Response::into_inner)
+}
+
+/// Selects a configuration using the caller's credentials and returns the
+/// resulting configuration state.
+pub async fn select_configuration(
+    config: &GrpcConfig, token: ForwardedToken,
+    request: SelectConfigurationRequest,
+) -> Result<ConfigurationState, Status> {
+    let mut client = client(config, token)?;
+
+    client
+        .select_configuration(request)
         .await
         .map(Response::into_inner)
 }

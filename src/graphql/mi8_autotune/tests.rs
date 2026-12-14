@@ -107,6 +107,21 @@ impl Mi8AutotuneApi for FakeApi {
         self.mutation_response.lock().unwrap().clone()
     }
 
+    async fn select_configuration(
+        &self, config: &GrpcConfig, token: ForwardedToken,
+        request: SelectConfigurationRequest,
+    ) -> std::result::Result<proto::ConfigurationState, Status> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((config.host_addr.clone(), token.get_token().unwrap()));
+        self.mutations
+            .lock()
+            .unwrap()
+            .push(("configuration", request.configuration_number));
+        self.configuration_response.lock().unwrap().clone()
+    }
+
     async fn set_operating_mode(
         &self, config: &GrpcConfig, token: ForwardedToken,
         request: SetOperatingModeRequest,
@@ -324,6 +339,12 @@ fn schema_exposes_mutations_with_non_null_bpms_and_subscriptions() {
     assert!(
         sdl.contains(
             "setOperatingMode(operatingMode: OperatingMode!): OperatingMode!"
+        ),
+        "{sdl}"
+    );
+    assert!(
+        sdl.contains(
+            "selectConfiguration(configurationNumber: Int!): ConfigurationState!"
         ),
         "{sdl}"
     );
@@ -646,6 +667,143 @@ async fn configuration_state_forwards_the_callers_token_and_config() {
 
 fn empty_api() -> Arc<FakeApi> {
     Arc::new(FakeApi::new(Ok(ListBpmsResponse { bpms: vec![] })))
+}
+
+fn select_mutation(number: i32) -> String {
+    format!(
+        "mutation {{ selectConfiguration(configurationNumber: {number}) {{ \
+         availableConfigurations {{ configurationNumber filename }} \
+         activeConfiguration {{ configurationNumber filename }} }} }}"
+    )
+}
+
+#[tokio::test]
+async fn select_configuration_forwards_number_and_returns_upstream_state() {
+    let api = empty_api();
+    *api.configuration_response.lock().unwrap() =
+        Ok(proto::ConfigurationState {
+            available_configurations: vec![
+                configuration_file(94, "file94.json"),
+                configuration_file(95, "file95.json"),
+            ],
+            active_configuration: Some(configuration_file(95, "file95.json")),
+        });
+    let response = schema(config(), api.clone())
+        .execute(select_mutation(95))
+        .await;
+
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data,
+        value!({"selectConfiguration": {
+            "availableConfigurations": [
+                {"configurationNumber": 94, "filename": "file94.json"},
+                {"configurationNumber": 95, "filename": "file95.json"},
+            ],
+            "activeConfiguration":
+                {"configurationNumber": 95, "filename": "file95.json"},
+        }})
+    );
+    assert_eq!(*api.mutations.lock().unwrap(), [("configuration", 95)]);
+    assert_eq!(api.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn select_configuration_rejects_non_positive_without_calling_upstream() {
+    let api = empty_api();
+    let schema = schema(config(), api.clone());
+    for number in [0, -1, i32::MIN] {
+        let response = schema.execute(select_mutation(number)).await;
+        assert_eq!(response.errors.len(), 1);
+        assert_eq!(
+            response.errors[0].message,
+            "configurationNumber must be positive"
+        );
+        assert_eq!(response.data, value!(null));
+    }
+    assert!(api.calls.lock().unwrap().is_empty());
+    assert!(api.mutations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn select_configuration_disabled_does_not_call_upstream() {
+    let api = empty_api();
+    let mut config = config();
+    config.mi8_autotune =
+        Upstream::disabled("MI8 Autotune", ["MI8_AUTOTUNE_GRPC_HOST"]);
+    let response = schema(config, api.clone())
+        .execute(select_mutation(94))
+        .await;
+
+    assert_eq!(response.errors.len(), 1);
+    assert_eq!(
+        response.errors[0].extensions.as_ref().unwrap().get("code"),
+        Some(&value!("FEATURE_DISABLED"))
+    );
+    assert_eq!(response.data, value!(null));
+    assert!(api.calls.lock().unwrap().is_empty());
+    assert!(api.mutations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn select_configuration_upstream_errors_are_safe() {
+    for status in [
+        Status::not_found("private configuration path"),
+        Status::permission_denied("private authorization"),
+        Status::failed_precondition("private validation token=secret"),
+        Status::unavailable("private host"),
+        Status::unauthenticated("private auth"),
+    ] {
+        let api = empty_api();
+        *api.configuration_response.lock().unwrap() = Err(status);
+        let response = schema(config(), api.clone())
+            .execute(select_mutation(94))
+            .await;
+        assert_safe_error(&response);
+        assert_eq!(response.data, value!(null));
+        assert_eq!(*api.mutations.lock().unwrap(), [("configuration", 94)]);
+    }
+}
+
+#[tokio::test]
+async fn http_select_configuration_forwards_each_callers_token_and_config() {
+    let api = empty_api();
+    let site = crate::graphql::create_mi8_autotune_router_with_api(
+        Arc::new(config()),
+        api.clone(),
+    );
+    for token in [Some("first-caller"), None] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/mi8-autotune")
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            request =
+                request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = site
+            .clone()
+            .call(
+                request
+                    .body(Body::from(
+                        json!({"query": select_mutation(94)}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        *api.calls.lock().unwrap(),
+        [
+            (
+                "http://mi8-autotune.test:50051".to_owned(),
+                "first-caller".to_owned()
+            ),
+            ("http://mi8-autotune.test:50051".to_owned(), String::new()),
+        ]
+    );
 }
 
 const MUTATIONS: [&str; 2] = [

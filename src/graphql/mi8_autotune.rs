@@ -14,9 +14,10 @@ use crate::{
         proto::{
             google::protobuf::Empty,
             services::mi8_autotune::v1::{
-                self as proto, ListBpmsResponse, SetArmedStateRequest,
-                SetOperatingModeRequest, SubscribeArmedStateResponse,
-                SubscribeAutotuneEventResponse, SubscribeOperatingModeResponse,
+                self as proto, ListBpmsResponse, SelectConfigurationRequest,
+                SetArmedStateRequest, SetOperatingModeRequest,
+                SubscribeArmedStateResponse, SubscribeAutotuneEventResponse,
+                SubscribeOperatingModeResponse,
             },
         },
     },
@@ -41,6 +42,11 @@ pub trait Mi8AutotuneApi: Send + Sync {
 
     async fn get_configuration_state(
         &self, config: &GrpcConfig, token: ForwardedToken,
+    ) -> std::result::Result<proto::ConfigurationState, Status>;
+
+    async fn select_configuration(
+        &self, config: &GrpcConfig, token: ForwardedToken,
+        request: SelectConfigurationRequest,
     ) -> std::result::Result<proto::ConfigurationState, Status>;
 
     async fn set_armed_state(
@@ -84,6 +90,13 @@ impl Mi8AutotuneApi for GrpcMi8AutotuneApi {
         &self, config: &GrpcConfig, token: ForwardedToken,
     ) -> std::result::Result<proto::ConfigurationState, Status> {
         mi8_autotune::get_configuration_state(config, token).await
+    }
+
+    async fn select_configuration(
+        &self, config: &GrpcConfig, token: ForwardedToken,
+        request: SelectConfigurationRequest,
+    ) -> std::result::Result<proto::ConfigurationState, Status> {
+        mi8_autotune::select_configuration(config, token, request).await
     }
 
     async fn set_armed_state(
@@ -232,6 +245,32 @@ impl Mi8AutotuneMutations {
             .await
             .map_err(handle_graphql_error)?;
         Ok(operating_mode)
+    }
+
+    /// Makes the given configuration active and returns the resulting
+    /// configuration state as reported by the upstream service. Selecting the
+    /// active configuration changes nothing. Developer-role callers can only
+    /// select while the operating mode is SHADOW.
+    async fn select_configuration(
+        &self, ctx: &Context<'_>, configuration_number: i32,
+    ) -> Result<ConfigurationState> {
+        let config = ctx.data::<Arc<ExtapiGlobalConfig>>()?;
+        let upstream = config.mi8_autotune.require()?;
+        if configuration_number <= 0 {
+            return Err("configurationNumber must be positive".into());
+        }
+        let state = ctx
+            .data::<Arc<dyn Mi8AutotuneApi>>()?
+            .select_configuration(
+                upstream,
+                forwarded_token(ctx),
+                SelectConfigurationRequest {
+                    configuration_number,
+                },
+            )
+            .await
+            .map_err(handle_graphql_error)?;
+        Ok(state.into())
     }
 }
 
