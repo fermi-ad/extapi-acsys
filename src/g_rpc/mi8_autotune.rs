@@ -13,7 +13,8 @@ use crate::{
         proto::{
             google::protobuf::Empty,
             services::mi8_autotune::v1::{
-                BpmReading, ListBpmsResponse, SetArmedStateRequest,
+                BpmReading, ConfigurationState, ListBpmsResponse,
+                SelectConfigurationRequest, SetArmedStateRequest,
                 SetOperatingModeRequest, SubscribeArmedStateResponse,
                 SubscribeAutotuneEventResponse, SubscribeOperatingModeResponse,
                 autotune_service_client::AutotuneServiceClient,
@@ -41,6 +42,32 @@ pub async fn list_bpms(
     let mut client = client(config, token)?;
 
     client.list_bpms(Empty {}).await.map(Response::into_inner)
+}
+
+/// Returns the selectable configurations and the active one, if any.
+pub async fn get_configuration_state(
+    config: &GrpcConfig, token: ForwardedToken,
+) -> Result<ConfigurationState, Status> {
+    let mut client = client(config, token)?;
+
+    client
+        .get_configuration_state(Empty {})
+        .await
+        .map(Response::into_inner)
+}
+
+/// Selects a configuration using the caller's credentials and returns the
+/// resulting configuration state.
+pub async fn select_configuration(
+    config: &GrpcConfig, token: ForwardedToken,
+    request: SelectConfigurationRequest,
+) -> Result<ConfigurationState, Status> {
+    let mut client = client(config, token)?;
+
+    client
+        .select_configuration(request)
+        .await
+        .map(Response::into_inner)
 }
 
 /// Requests an armed-state change using the caller's credentials.
