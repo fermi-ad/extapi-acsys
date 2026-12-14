@@ -94,21 +94,20 @@ impl From<proto::SubscribeAutotuneEventResponse> for AutotuneEventUpdate {
     }
 }
 
-/// One selectable configuration file.
+/// One selectable autotune configuration.
 #[derive(SimpleObject, Debug, Eq, PartialEq)]
-pub struct ConfigurationFile {
+pub struct Configuration {
     /// Positive number used to select this configuration.
-    pub configuration_number: i32,
-    /// Saved description from the configuration file's header, for display.
-    /// It is not a filesystem name or path.
-    pub filename: String,
+    pub number: i32,
+    /// Saved description of this configuration, for display.
+    pub name: String,
 }
 
-impl From<proto::ConfigurationFileMetadata> for ConfigurationFile {
+impl From<proto::ConfigurationFileMetadata> for Configuration {
     fn from(file: proto::ConfigurationFileMetadata) -> Self {
         Self {
-            configuration_number: file.configuration_number,
-            filename: file.filename,
+            number: file.configuration_number,
+            name: file.filename,
         }
     }
 }
@@ -117,9 +116,9 @@ impl From<proto::ConfigurationFileMetadata> for ConfigurationFile {
 #[derive(SimpleObject, Debug, Eq, PartialEq)]
 pub struct ConfigurationState {
     /// All selectable configurations, in upstream order.
-    pub available_configurations: Vec<ConfigurationFile>,
+    pub available_configurations: Vec<Configuration>,
     /// The active configuration, or `null` when none is loaded.
-    pub active_configuration: Option<ConfigurationFile>,
+    pub active_configuration: Option<Configuration>,
 }
 
 impl From<proto::ConfigurationState> for ConfigurationState {
@@ -128,11 +127,11 @@ impl From<proto::ConfigurationState> for ConfigurationState {
             available_configurations: state
                 .available_configurations
                 .into_iter()
-                .map(ConfigurationFile::from)
+                .map(Configuration::from)
                 .collect(),
             active_configuration: state
                 .active_configuration
-                .map(ConfigurationFile::from),
+                .map(Configuration::from),
         }
     }
 }

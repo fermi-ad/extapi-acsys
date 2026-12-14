@@ -252,7 +252,10 @@ impl Mi8AutotuneMutations {
     /// active configuration changes nothing. Developer-role callers can only
     /// select while the operating mode is SHADOW.
     async fn select_configuration(
-        &self, ctx: &Context<'_>, configuration_number: i32,
+        &self, ctx: &Context<'_>,
+        #[graphql(desc = "The `number` of a configuration from \
+                          `availableConfigurations`. Must be positive.")]
+        configuration_number: i32,
     ) -> Result<ConfigurationState> {
         let config = ctx.data::<Arc<ExtapiGlobalConfig>>()?;
         let upstream = config.mi8_autotune.require()?;

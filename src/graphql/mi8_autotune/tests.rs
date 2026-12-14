@@ -324,10 +324,10 @@ fn schema_exposes_mutations_with_non_null_bpms_and_subscriptions() {
     assert!(sdl.contains("bpms: [String!]!"), "{sdl}");
     for field in [
         "configurationState: ConfigurationState!",
-        "availableConfigurations: [ConfigurationFile!]!",
-        "activeConfiguration: ConfigurationFile\n",
-        "configurationNumber: Int!",
-        "filename: String!",
+        "availableConfigurations: [Configuration!]!",
+        "activeConfiguration: Configuration\n",
+        "number: Int!",
+        "name: String!",
     ] {
         assert!(sdl.contains(field), "{sdl}");
     }
@@ -344,10 +344,14 @@ fn schema_exposes_mutations_with_non_null_bpms_and_subscriptions() {
     );
     assert!(
         sdl.contains(
-            "selectConfiguration(configurationNumber: Int!): ConfigurationState!"
+            "selectConfiguration(\n\t\t\"\"\"\n\t\tThe `number` of a configuration \
+             from `availableConfigurations`. Must be positive.\n\t\t\"\"\"\n\t\t\
+             configurationNumber: Int!\n\t): ConfigurationState!"
         ),
         "{sdl}"
     );
+    assert!(!sdl.contains("ConfigurationFile"), "{sdl}");
+    assert!(!sdl.contains("filename"), "{sdl}");
     assert!(
         sdl.contains("subscription: Mi8AutotuneSubscriptions"),
         "{sdl}"
@@ -514,17 +518,17 @@ fn bpm_reading_exposes_numeric_value_only_for_valid_quality() {
 }
 
 fn configuration_file(
-    number: i32, filename: &str,
+    number: i32, name: &str,
 ) -> proto::ConfigurationFileMetadata {
     proto::ConfigurationFileMetadata {
         configuration_number: number,
-        filename: filename.to_owned(),
+        filename: name.to_owned(),
     }
 }
 
 const CONFIGURATION_QUERY: &str = "{ configurationState { \
-     availableConfigurations { configurationNumber filename } \
-     activeConfiguration { configurationNumber filename } } }";
+     availableConfigurations { number name } \
+     activeConfiguration { number name } } }";
 
 #[tokio::test]
 async fn configuration_state_maps_available_in_order_and_active() {
@@ -549,11 +553,11 @@ async fn configuration_state_maps_available_in_order_and_active() {
         response.data,
         value!({"configurationState": {
             "availableConfigurations": [
-                {"configurationNumber": 96, "filename": "MI8 Tune on $1C to RR, Full Line"},
-                {"configurationNumber": 94, "filename": "MI8 Tune on $1D, 818 nobbled"},
+                {"number": 96, "name": "MI8 Tune on $1C to RR, Full Line"},
+                {"number": 94, "name": "MI8 Tune on $1D, 818 nobbled"},
             ],
             "activeConfiguration":
-                {"configurationNumber": 94, "filename": "MI8 Tune on $1D, 818 nobbled"},
+                {"number": 94, "name": "MI8 Tune on $1D, 818 nobbled"},
         }})
     );
     assert_eq!(api.calls.lock().unwrap().len(), 1);
@@ -577,7 +581,7 @@ async fn configuration_state_reports_null_when_nothing_is_active() {
         response.data,
         value!({"configurationState": {
             "availableConfigurations": [
-                {"configurationNumber": 95, "filename": "MI8 Tune on $15 to RR, Full Line"},
+                {"number": 95, "name": "MI8 Tune on $15 to RR, Full Line"},
             ],
             "activeConfiguration": null,
         }})
@@ -675,8 +679,8 @@ fn empty_api() -> Arc<FakeApi> {
 fn select_mutation(number: i32) -> String {
     format!(
         "mutation {{ selectConfiguration(configurationNumber: {number}) {{ \
-         availableConfigurations {{ configurationNumber filename }} \
-         activeConfiguration {{ configurationNumber filename }} }} }}"
+         availableConfigurations {{ number name }} \
+         activeConfiguration {{ number name }} }} }}"
     )
 }
 
@@ -703,11 +707,11 @@ async fn select_configuration_forwards_number_and_returns_upstream_state() {
         response.data,
         value!({"selectConfiguration": {
             "availableConfigurations": [
-                {"configurationNumber": 94, "filename": "MI8 Tune on $1D, 818 nobbled"},
-                {"configurationNumber": 95, "filename": "MI8 Tune on $15 to RR, Full Line"},
+                {"number": 94, "name": "MI8 Tune on $1D, 818 nobbled"},
+                {"number": 95, "name": "MI8 Tune on $15 to RR, Full Line"},
             ],
             "activeConfiguration":
-                {"configurationNumber": 95, "filename": "MI8 Tune on $15 to RR, Full Line"},
+                {"number": 95, "name": "MI8 Tune on $15 to RR, Full Line"},
         }})
     );
     assert_eq!(*api.mutations.lock().unwrap(), [("configuration", 95)]);
