@@ -99,7 +99,8 @@ impl From<proto::SubscribeAutotuneEventResponse> for AutotuneEventUpdate {
 pub struct ConfigurationFile {
     /// Positive number used to select this configuration.
     pub configuration_number: i32,
-    /// File basename for display, not a server-local path.
+    /// Saved description from the configuration file's header, for display.
+    /// It is not a filesystem name or path.
     pub filename: String,
 }
 

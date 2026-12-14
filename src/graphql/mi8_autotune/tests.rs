@@ -532,10 +532,13 @@ async fn configuration_state_maps_available_in_order_and_active() {
     *api.configuration_response.lock().unwrap() =
         Ok(proto::ConfigurationState {
             available_configurations: vec![
-                configuration_file(96, "file96.json"),
-                configuration_file(94, "file94.json"),
+                configuration_file(96, "MI8 Tune on $1C to RR, Full Line"),
+                configuration_file(94, "MI8 Tune on $1D, 818 nobbled"),
             ],
-            active_configuration: Some(configuration_file(94, "file94.json")),
+            active_configuration: Some(configuration_file(
+                94,
+                "MI8 Tune on $1D, 818 nobbled",
+            )),
         });
     let response = schema(config(), api.clone())
         .execute(CONFIGURATION_QUERY)
@@ -546,11 +549,11 @@ async fn configuration_state_maps_available_in_order_and_active() {
         response.data,
         value!({"configurationState": {
             "availableConfigurations": [
-                {"configurationNumber": 96, "filename": "file96.json"},
-                {"configurationNumber": 94, "filename": "file94.json"},
+                {"configurationNumber": 96, "filename": "MI8 Tune on $1C to RR, Full Line"},
+                {"configurationNumber": 94, "filename": "MI8 Tune on $1D, 818 nobbled"},
             ],
             "activeConfiguration":
-                {"configurationNumber": 94, "filename": "file94.json"},
+                {"configurationNumber": 94, "filename": "MI8 Tune on $1D, 818 nobbled"},
         }})
     );
     assert_eq!(api.calls.lock().unwrap().len(), 1);
@@ -563,7 +566,7 @@ async fn configuration_state_reports_null_when_nothing_is_active() {
         Ok(proto::ConfigurationState {
             available_configurations: vec![configuration_file(
                 95,
-                "file95.json",
+                "MI8 Tune on $15 to RR, Full Line",
             )],
             active_configuration: None,
         });
@@ -574,7 +577,7 @@ async fn configuration_state_reports_null_when_nothing_is_active() {
         response.data,
         value!({"configurationState": {
             "availableConfigurations": [
-                {"configurationNumber": 95, "filename": "file95.json"},
+                {"configurationNumber": 95, "filename": "MI8 Tune on $15 to RR, Full Line"},
             ],
             "activeConfiguration": null,
         }})
@@ -683,10 +686,13 @@ async fn select_configuration_forwards_number_and_returns_upstream_state() {
     *api.configuration_response.lock().unwrap() =
         Ok(proto::ConfigurationState {
             available_configurations: vec![
-                configuration_file(94, "file94.json"),
-                configuration_file(95, "file95.json"),
+                configuration_file(94, "MI8 Tune on $1D, 818 nobbled"),
+                configuration_file(95, "MI8 Tune on $15 to RR, Full Line"),
             ],
-            active_configuration: Some(configuration_file(95, "file95.json")),
+            active_configuration: Some(configuration_file(
+                95,
+                "MI8 Tune on $15 to RR, Full Line",
+            )),
         });
     let response = schema(config(), api.clone())
         .execute(select_mutation(95))
@@ -697,11 +703,11 @@ async fn select_configuration_forwards_number_and_returns_upstream_state() {
         response.data,
         value!({"selectConfiguration": {
             "availableConfigurations": [
-                {"configurationNumber": 94, "filename": "file94.json"},
-                {"configurationNumber": 95, "filename": "file95.json"},
+                {"configurationNumber": 94, "filename": "MI8 Tune on $1D, 818 nobbled"},
+                {"configurationNumber": 95, "filename": "MI8 Tune on $15 to RR, Full Line"},
             ],
             "activeConfiguration":
-                {"configurationNumber": 95, "filename": "file95.json"},
+                {"configurationNumber": 95, "filename": "MI8 Tune on $15 to RR, Full Line"},
         }})
     );
     assert_eq!(*api.mutations.lock().unwrap(), [("configuration", 95)]);
