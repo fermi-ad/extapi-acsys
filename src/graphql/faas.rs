@@ -4,9 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tracing::{error, info, instrument};
 
-// Pull in global types.
-use super::types as global;
-
 pub mod types;
 
 #[derive(Default, Debug)]
@@ -166,15 +163,13 @@ impl FaasQueries {
     ) -> HashMap<String, String> {
         use futures::TryFutureExt;
 
-        let m = reqwest::get(format!(
+        reqwest::get(format!(
             "https://ad-services.fnal.gov/faas/system/{}",
             system_id
         ))
         .and_then(|r| r.json::<HashMap<String, String>>())
         .await
-        .unwrap_or_default();
-
-        m
+        .unwrap_or_default()
     }
 
     #[doc = "Retrieve scanner config by system id and scanner type"]
@@ -205,15 +200,13 @@ impl FaasQueries {
     async fn retrieve_scan_progress(&self, scan_id: String) -> String {
         use futures::TryFutureExt;
         info!("Made it to retrieve scan progress");
-        let m = reqwest::get(format!(
+        reqwest::get(format!(
             "https://ad-services.fnal.gov/faas/progress-value-during-scan/{}",
             scan_id
         ))
         .and_then(|r| r.text())
         .await
-        .unwrap_or_default();
-
-        m
+        .unwrap_or_default()
     }
 
     #[doc = "Retrieve all scan results"]
