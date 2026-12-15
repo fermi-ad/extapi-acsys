@@ -46,11 +46,6 @@ impl FaasQueries {
                     info!("[ClinksToUnix] show unix value {0}", clunx.unix);
                     clunx.unix
                 }
-                Ok(clunx) => {
-                    info!("[ClinksToUnix] show unix value {0}", clunx.unix);
-                    clunx.unix
-                }
-
                 Err(er) => {
                     info!("Error: {er}");
                     0
@@ -80,10 +75,6 @@ impl FaasQueries {
 
         if let Some(resp) = res {
             match resp.json::<ClinksUnix>().await {
-                Ok(clunx) => {
-                    info!("[UnixToClinks] show clinks value {0}", clunx.clinks);
-                    Some(clunx.clinks)
-                }
                 Ok(clunx) => {
                     info!("[UnixToClinks] show clinks value {0}", clunx.clinks);
                     Some(clunx.clinks)
