@@ -105,7 +105,6 @@ impl FaasQueries {
         use futures::TryFutureExt;
         info!("Made it to Retrieve systems");
 
-
         let m = reqwest::get("https://ad-services.fnal.gov/faas/systems")
             .and_then(|r| r.json::<HashMap<String, String>>())
             .await
@@ -150,9 +149,6 @@ impl FaasQueries {
     async fn retrieve_scan_by_id(
         &self, scan_id: String,
     ) -> HashMap<String, String> {
-    async fn retrieve_scan_by_id(
-        &self, scan_id: String,
-    ) -> HashMap<String, String> {
         use futures::TryFutureExt;
         info!(
             "[AcsysProxy] Retrieve scans by scan id with scan id {}",
@@ -175,9 +171,6 @@ impl FaasQueries {
 
     #[doc = "Retrieve system by system id"]
     #[instrument(skip(self))]
-    async fn retrieve_system(
-        &self, system_id: String,
-    ) -> HashMap<String, String> {
     async fn retrieve_system(
         &self, system_id: String,
     ) -> HashMap<String, String> {
