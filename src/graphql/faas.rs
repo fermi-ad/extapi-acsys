@@ -1,6 +1,5 @@
-use crate::info;
+use crate::graphql::auth_handlers::AuthInfo;
 use async_graphql::*;
-use reqwest::RequestBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tracing::{error, info, instrument};
@@ -270,9 +269,7 @@ impl FaasMutations {
         let client = reqwest::Client::new();
         let res = client
             .post("https://ad-services.fnal.gov/faas/start-scan-fin")
-            .bearer_auth(
-                _ctxt.data::<global::AuthInfo>().unwrap().token().unwrap(),
-            )
+            .bearer_auth(_ctxt.data::<AuthInfo>().unwrap().token().unwrap())
             .json(&parameters)
             .send()
             .await
