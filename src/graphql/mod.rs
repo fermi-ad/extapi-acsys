@@ -193,9 +193,12 @@ fn create_devdb_router() -> Router {
 fn create_faas_router() -> Router {
     const Q_ENDPOINT: &str = "/faas";
 
-    let schema =
-        Schema::build(faas::FaasQueries, EmptyMutation, EmptySubscription)
-            .finish();
+    let schema = Schema::build(
+        faas::FaasQueries,
+        faas::FaasMutations,
+        EmptySubscription,
+    )
+    .finish();
 
     let graphiql = axum::response::Html(
         async_graphql::http::GraphiQLSource::build()
