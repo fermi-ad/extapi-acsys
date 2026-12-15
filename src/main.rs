@@ -1,9 +1,12 @@
+use std::process::ExitCode;
+
 use clap::Parser;
-use tracing::{info, subscriber};
+use tracing::{error, info, subscriber};
 use tracing_subscriber::{
     Registry, filter::EnvFilter, fmt::layer, layer::SubscriberExt,
 };
 
+mod config;
 mod g_rpc;
 mod graphql;
 
@@ -16,7 +19,7 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let args = Args::parse();
 
     // Set up logging.
@@ -32,6 +35,16 @@ async fn main() {
     subscriber::set_global_default(subscriber)
         .expect("Unable to set global default subscriber");
 
+    info!("acquiring configuration values");
+    let global_config = match config::get_global_config() {
+        Ok(config) => config,
+        Err(err) => {
+            error!(%err, "invalid configuration; refusing to start");
+            return ExitCode::FAILURE;
+        }
+    };
+
     info!("starting");
-    graphql::start_service(args.port).await;
+    graphql::start_service(args.port, global_config).await;
+    ExitCode::SUCCESS
 }
