@@ -1,6 +1,5 @@
 use async_graphql::InputObject;
 use serde::Serialize;
-use std::fmt;
 
 #[derive(InputObject, Serialize)]
 // At some point the scan parameters will be broken up by user level.
