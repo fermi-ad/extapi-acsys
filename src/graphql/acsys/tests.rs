@@ -890,3 +890,465 @@ fn test_apply_x_axis_truncates_mismatched_lengths() {
         ]
     );
 }
+
+// -----------------------------------------------------------------------
+// reading_to_reply / xlat_reply
+//
+// Regression tests for a panic found in production: a DPM reading
+// whose `data` payload is a device type that `DataType::try_from`
+// doesn't translate (or is simply missing required fields) must
+// produce a `DataReplyResult::Err`, never panic the subscription
+// task via `.unwrap()`.
+
+use crate::g_rpc::proto::{
+    common::device,
+    google::protobuf::Timestamp,
+    services::daq::{Reading, ReadingReply, Readings, reading_reply},
+};
+
+#[allow(deprecated)]
+fn reading_with(
+    timestamp: Option<Timestamp>, data: Option<device::Value>,
+) -> ReadingReply {
+    ReadingReply {
+        index: 0,
+        value: Some(reading_reply::Value::Readings(Readings {
+            reading: vec![Reading {
+                timestamp,
+                data,
+                status: None,
+            }],
+        })),
+    }
+}
+
+fn ts(seconds: i64) -> Timestamp {
+    Timestamp { seconds, nanos: 0 }
+}
+
+fn analog_alarm() -> device::value::AnalogAlarm {
+    device::value::AnalogAlarm {
+        minimum: 0.0,
+        maximum: 0.0,
+        alarm_enable: false,
+        alarm_status: false,
+        abort: false,
+        abort_inhibit: false,
+        tries_needed: 0,
+        tries_now: 0,
+    }
+}
+
+// A device type that `DataType::try_from` doesn't yet translate
+// (e.g. an analog-alarm payload) must surface as an `Err`, not panic.
+#[test]
+fn test_reading_to_reply_untranslated_device_type_is_err() {
+    let rdg = reading_with(
+        Some(ts(100)),
+        Some(device::Value {
+            value: Some(device::value::Value::AnaAlarm(analog_alarm())),
+        }),
+    );
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(
+        err.message.contains("don't yet translate"),
+        "{}",
+        err.message
+    );
+}
+
+// A reading with no timestamp must be an `Err`, not a panic on
+// `.unwrap()`.
+#[test]
+fn test_reading_to_reply_missing_timestamp_is_err() {
+    let rdg = reading_with(
+        None,
+        Some(device::Value {
+            value: Some(device::value::Value::Scalar(1.0)),
+        }),
+    );
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(err.message.contains("timestamp"), "{}", err.message);
+}
+
+// A reading with no `data` payload at all must be an `Err`.
+#[test]
+fn test_reading_to_reply_missing_data_is_err() {
+    let rdg = reading_with(Some(ts(100)), None);
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(err.message.contains("no data"), "{}", err.message);
+}
+
+// A `ReadingReply` with neither `Readings` nor `Status` set (the
+// `None` arm, previously `unreachable!()`) must be an `Err`.
+#[test]
+fn test_reading_to_reply_missing_value_is_err() {
+    let rdg = ReadingReply {
+        index: 0,
+        value: None,
+    };
+
+    let err = reading_to_reply(rdg).unwrap_err();
+    assert!(err.message.contains("missing"), "{}", err.message);
+}
+
+// A well-formed Scalar reading still succeeds (no regression on the
+// happy path).
+#[test]
+fn test_reading_to_reply_scalar_succeeds() {
+    let rdg = reading_with(
+        Some(ts(100)),
+        Some(device::Value {
+            value: Some(device::value::Value::Scalar(42.0)),
+        }),
+    );
+
+    let reply = reading_to_reply(rdg).unwrap();
+    assert_eq!(reply.ref_id, 0);
+    assert_eq!(reply.data.len(), 1);
+    assert_eq!(reply.data[0].timestamp, 100.0);
+}
+
+// `xlat_reply` must propagate a `reading_to_reply` failure as an
+// `Err` rather than panicking when the gRPC call itself succeeded
+// but returned a malformed payload.
+#[test]
+fn test_xlat_reply_propagates_malformed_payload_error() {
+    let rdg = reading_with(
+        Some(ts(1)),
+        Some(device::Value {
+            value: Some(device::value::Value::AnaAlarm(analog_alarm())),
+        }),
+    );
+
+    let result = xlat_reply(Ok(rdg));
+    assert!(result.is_err());
+}
+
+// -----------------------------------------------------------------------
+// trim_stale_live_data
+//
+// Regression test for the bug reported in the postmortem: DPM's
+// "device not found" notification arrives in-band as a `StatusReply`
+// stamped with a synthetic `now()` timestamp (see `reading_to_reply`).
+// When the live leg's `start_time` cutoff is in the future (an
+// explicit future `start_time`, or `validate_timestamp: true`), that
+// synthetic stamp is always "stale" relative to the cutoff, so
+// `connect_live`'s timestamp filter must not silently drop it --
+// doing so leaves the client with no error at all, just a
+// subscription that quietly ends (DPM never sends another reply for
+// that index once a status has been returned).
+
+fn status_reply(status: i16) -> global::DataReply {
+    global::DataReply {
+        ref_id: 0,
+        data: vec![global::DataInfo {
+            timestamp: now(),
+            result: global::DataType::StatusReply(global::StatusReply {
+                status,
+            }),
+        }],
+    }
+}
+
+fn scalar_reply(timestamp: f64, value: f64) -> global::DataReply {
+    global::DataReply {
+        ref_id: 0,
+        data: vec![global::DataInfo {
+            timestamp,
+            result: global::DataType::Scalar(global::Scalar {
+                scalar_value: value,
+            }),
+        }],
+    }
+}
+
+// A `StatusReply` (e.g. "device not found") must always be forwarded
+// to the client, even when its synthetic `now()` timestamp falls
+// before a future `start_time` cutoff -- it must never be silently
+// trimmed away like stale real data would be.
+#[test]
+fn test_trim_stale_live_data_forwards_status_reply_past_future_cutoff() {
+    let future_cutoff = now() + 3_600.0; // one hour in the future
+    let reply = Ok(status_reply(-3315));
+
+    let result = trim_stale_live_data(reply, future_cutoff);
+
+    let reply = result
+        .expect("a StatusReply must never be dropped by the stale filter")
+        .expect("a StatusReply is not a transport error");
+
+    assert_eq!(reply.data.len(), 1);
+    assert!(matches!(
+        reply.data[0].result,
+        global::DataType::StatusReply(global::StatusReply { status: -3315 })
+    ));
+}
+
+// Normal (non-status) data that genuinely predates the cutoff must
+// still be trimmed -- no regression on the happy path this filter
+// exists for.
+#[test]
+fn test_trim_stale_live_data_still_trims_stale_scalar_data() {
+    let cutoff = 100.0;
+    let reply = Ok(scalar_reply(50.0, 1.0));
+
+    let result = trim_stale_live_data(reply, cutoff);
+
+    assert!(result.is_none());
+}
+
+// Scalar data at or after the cutoff is forwarded unchanged.
+#[test]
+fn test_trim_stale_live_data_forwards_fresh_scalar_data() {
+    let cutoff = 100.0;
+    let reply = Ok(scalar_reply(150.0, 1.0));
+
+    let result = trim_stale_live_data(reply, cutoff);
+
+    let reply = result.unwrap().unwrap();
+    assert_eq!(reply.data.len(), 1);
+}
+
+// A transport-level error must always be forwarded immediately,
+// regardless of `start_time`.
+#[test]
+fn test_trim_stale_live_data_forwards_transport_error() {
+    let reply: DataReplyResult = Err(Error::new("boom"));
+
+    let result = trim_stale_live_data(reply, 100.0);
+
+    assert_eq!(result.unwrap().unwrap_err().message, "boom");
+}
+
+// -----------------------------------------------------------------------
+// is_epics_transport_failure
+//
+// Code-review finding: classifying EPICS 5xx/401/403 responses as
+// the "device not found" sentinel lets a genuine EPICS outage or bad
+// credential hide behind a successful-looking empty race result
+// whenever ACNET also comes back empty. These tests pin down the
+// exact status-code boundary `is_epics_transport_failure` must
+// enforce so that regression can't creep back in silently.
+
+#[test]
+fn test_is_epics_transport_failure_server_errors_are_failures() {
+    for code in [500u16, 502, 503, 599] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(
+            is_epics_transport_failure(status),
+            "HTTP {code} must be treated as a transport failure"
+        );
+    }
+}
+
+#[test]
+fn test_is_epics_transport_failure_auth_failures_are_failures() {
+    for code in [401u16, 403] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(
+            is_epics_transport_failure(status),
+            "HTTP {code} must be treated as a transport failure"
+        );
+    }
+}
+
+// A non-2xx status that is neither a server error nor an auth
+// failure (e.g. 404, the conventional "no such PV" response) must
+// still be classified as the "not found" sentinel, not a transport
+// failure -- this is the normal, successful "unknown device" path
+// this function must not disturb.
+#[test]
+fn test_is_epics_transport_failure_not_found_style_codes_are_not_failures() {
+    for code in [400u16, 404, 429] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(
+            !is_epics_transport_failure(status),
+            "HTTP {code} must NOT be treated as a transport failure"
+        );
+    }
+}
+
+// A successful status is never a transport failure (the function is
+// only ever called on the non-2xx path, but this guards the
+// boundary explicitly).
+#[test]
+fn test_is_epics_transport_failure_success_is_not_a_failure() {
+    assert!(!is_epics_transport_failure(reqwest::StatusCode::OK));
+}
+
+// -----------------------------------------------------------------------
+// seek_to_data_array
+
+// Runs `seek_to_data_array` over `body`, served `cap` bytes at a time,
+// and returns the outcome plus the byte that follows the opening `[`
+// of the data array. It runs on its own thread because the original
+// bug was a busy loop that never yields: a `tokio::time::timeout`
+// can't interrupt that, but a channel timeout can fail the test
+// instead of hanging the whole suite.
+fn seek_in_chunks(
+    body: &[u8], cap: usize,
+) -> (std::io::Result<bool>, Option<u8>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let body = body.to_vec();
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = rt.block_on(async {
+            let mut r =
+                BufReader::with_capacity(cap, std::io::Cursor::new(body));
+            let res = ACSysSubscriptions::seek_to_data_array(&mut r).await;
+            let next = if res.is_ok() {
+                r.read_u8().await.ok()
+            } else {
+                None
+            };
+
+            (res, next)
+        });
+
+        let _ = tx.send(result);
+    });
+
+    rx.recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("seek_to_data_array hung (cap = {cap})"))
+}
+
+// The key may straddle any chunk boundary, however small the chunks.
+#[test]
+fn test_seek_to_data_array_key_split_across_chunks() {
+    for cap in 1..=40 {
+        let (res, next) =
+            seek_in_chunks(br#"{"meta":{"pv":"x"},"data":[{"secs":1}]}"#, cap);
+
+        assert!(
+            res.unwrap_or_else(|e| panic!("cap {cap}: {e}")),
+            "cap {cap}: key not found"
+        );
+        assert_eq!(next, Some(b'{'), "cap {cap}");
+    }
+}
+
+// A body that ends cleanly without the key (including one shorter
+// than the key, such as `[]`) used to spin forever. It must report
+// "no data array" -- `Ok(false)` -- not an error: see H2.
+#[test]
+fn test_seek_to_data_array_without_key_reports_no_array() {
+    let bodies: [&[u8]; 4] = [b"[]", b"", b"{}", br#"{"dat":[1]}"#];
+
+    for body in bodies {
+        for cap in 1..=8 {
+            let (res, _) = seek_in_chunks(body, cap);
+
+            assert!(
+                !res.unwrap_or_else(|e| panic!(
+                    "body {:?}, cap {cap}: {e}",
+                    String::from_utf8_lossy(body)
+                )),
+                "body {:?}, cap {cap}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+}
+
+// A body that ends after the key but before the array's `[` is
+// truncated/malformed and must stay an error.
+#[test]
+fn test_seek_to_data_array_eof_after_key_is_an_error() {
+    for cap in 1..=8 {
+        let (res, _) = seek_in_chunks(br#"{"data":"#, cap);
+
+        assert_eq!(
+            res.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "cap {cap}"
+        );
+    }
+}
+
+// A failed partial match must restart correctly: here the first `"`
+// of the real key directly follows a failed attempt (`""data"`).
+#[test]
+fn test_seek_to_data_array_restarts_partial_match() {
+    for cap in 1..=8 {
+        let (res, next) = seek_in_chunks(br#"{"x":""data":[7]}"#, cap);
+
+        assert!(
+            res.unwrap_or_else(|e| panic!("cap {cap}: {e}")),
+            "cap {cap}: key not found"
+        );
+        assert_eq!(next, Some(b'7'), "cap {cap}");
+    }
+}
+
+// -----------------------------------------------------------------------
+// H2: an EPICS response with no `"data"` key is an *empty* result
+
+// EPICS answers `200 OK` with a bare `[]` for a PV it doesn't know.
+// That is a normal "no data" outcome, not a transport failure, so the
+// event stream must simply close without yielding anything.
+#[tokio::test]
+async fn test_archiver_events_body_without_data_key_is_empty_not_error() {
+    for body in ["[]", "[ ]\n"] {
+        let items = ACSysSubscriptions::archiver_events(std::io::Cursor::new(
+            body.as_bytes().to_vec(),
+        ))
+        .collect::<Vec<_>>()
+        .await;
+
+        assert!(
+            items.is_empty(),
+            "body {body:?} should yield no items, got {items:?}"
+        );
+    }
+}
+
+// The user-visible symptom: ACNET authoritatively reports "not found"
+// while EPICS answers `[]`. The client must receive ACNET's in-band
+// `StatusReply`, not an "EPICS archiver unavailable" error.
+#[tokio::test]
+async fn test_race_epics_empty_body_acnet_not_found_yields_not_found_status() {
+    let epics = data_stream::group_scalars::<500, _>(
+        ACSysSubscriptions::archiver_events(std::io::Cursor::new(
+            b"[]".to_vec(),
+        )),
+    );
+    let acnet = stream::iter(vec![Ok(global::DataReply {
+        ref_id: 0,
+        data: vec![global::DataInfo {
+            timestamp: 0.0,
+            result: global::DataType::StatusReply(global::StatusReply {
+                status: ACNET_DEVICE_NOT_FOUND_STATUS,
+            }),
+        }],
+    })]);
+    let mut s = data_stream::race_archives::<ACNET_DEVICE_NOT_FOUND_STATUS, _, _>(
+        epics, acnet,
+    );
+
+    let item = s
+        .next()
+        .await
+        .expect("race must produce a result")
+        .expect("an empty EPICS body must not surface as an error");
+
+    assert!(
+        matches!(
+            item.data.as_slice(),
+            [global::DataInfo {
+                result: global::DataType::StatusReply(global::StatusReply {
+                    status: ACNET_DEVICE_NOT_FOUND_STATUS
+                }),
+                ..
+            }]
+        ),
+        "expected ACNET's NOT_FOUND status, got {item:?}"
+    );
+    assert!(s.next().await.is_none());
+}
