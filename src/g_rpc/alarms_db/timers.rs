@@ -17,7 +17,7 @@ use crate::{
 };
 use chrono::{DateTime, Timelike, Utc};
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::{Response, Status};
+use rust_grpc_lib::tonic::{Response, Status};
 
 /// Creates a new [`AlarmTimer`] in the database.
 ///
@@ -33,7 +33,7 @@ pub async fn create(
     alarms_db_config: &GrpcConfig, token: ForwardedToken, device: String,
     end_time: Option<DateTime<Utc>>, timer_type: String, updated_by: String,
 ) -> Result<AlarmTimer, Status> {
-    let mut client = AlarmTimerServiceClient::from_endpoint_with_provider(
+    let mut client = AlarmTimerServiceClient::authenticated(
         &alarms_db_config.host_addr,
         token,
     )
@@ -60,7 +60,7 @@ pub async fn delete(
     alarms_db_config: &GrpcConfig, token: ForwardedToken, device: String,
     timer_type: String,
 ) -> Result<Empty, Status> {
-    let mut client = AlarmTimerServiceClient::from_endpoint_with_provider(
+    let mut client = AlarmTimerServiceClient::authenticated(
         &alarms_db_config.host_addr,
         token,
     )
@@ -79,7 +79,7 @@ pub async fn read(
     alarms_db_config: &GrpcConfig, token: ForwardedToken, timer_type: String,
     user: String,
 ) -> Result<AlarmTimers, Status> {
-    let mut client = AlarmTimerServiceClient::from_endpoint_with_provider(
+    let mut client = AlarmTimerServiceClient::authenticated(
         &alarms_db_config.host_addr,
         token,
     )
@@ -107,7 +107,7 @@ pub async fn update(
     alarms_db_config: &GrpcConfig, token: ForwardedToken, device: String,
     end_time: Option<DateTime<Utc>>, timer_type: String, updated_by: String,
 ) -> Result<AlarmTimer, Status> {
-    let mut client = AlarmTimerServiceClient::from_endpoint_with_provider(
+    let mut client = AlarmTimerServiceClient::authenticated(
         &alarms_db_config.host_addr,
         token,
     )

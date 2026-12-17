@@ -1,7 +1,7 @@
 //! Client adapter for the BLM gRPC service.
 
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::{Response, Status, Streaming};
+use rust_grpc_lib::tonic::{Response, Status, Streaming};
 
 use crate::{
     config::GrpcConfig,
@@ -21,9 +21,8 @@ pub async fn list_integrated_loss_devices(
     config: &GrpcConfig, token: ForwardedToken,
     request: ListIntegratedLossRequest,
 ) -> Result<ListIntegratedLossResponse, Status> {
-    let mut client =
-        BlmServiceClient::from_endpoint_with_provider(&config.host_addr, token)
-            .map_err(|error| handle_rpc_error(error, "BLM Service"))?;
+    let mut client = BlmServiceClient::authenticated(&config.host_addr, token)
+        .map_err(|error| handle_rpc_error(error, "BLM Service"))?;
 
     client
         .list_integrated_loss_devices(request)
@@ -36,9 +35,8 @@ pub async fn subscribe_loss_ratio(
     config: &GrpcConfig, token: ForwardedToken,
     request: SubscribeLossRatioRequest,
 ) -> Result<Streaming<SubscribeLossRatioResponse>, Status> {
-    let mut client =
-        BlmServiceClient::from_endpoint_with_provider(&config.host_addr, token)
-            .map_err(|error| handle_rpc_error(error, "BLM Service"))?;
+    let mut client = BlmServiceClient::authenticated(&config.host_addr, token)
+        .map_err(|error| handle_rpc_error(error, "BLM Service"))?;
 
     client
         .subscribe_loss_ratio(request)
@@ -51,9 +49,8 @@ pub async fn subscribe_beam_throughput(
     config: &GrpcConfig, token: ForwardedToken,
     request: SubscribeBeamThroughputRequest,
 ) -> Result<Streaming<SubscribeBeamThroughputResponse>, Status> {
-    let mut client =
-        BlmServiceClient::from_endpoint_with_provider(&config.host_addr, token)
-            .map_err(|error| handle_rpc_error(error, "BLM Service"))?;
+    let mut client = BlmServiceClient::authenticated(&config.host_addr, token)
+        .map_err(|error| handle_rpc_error(error, "BLM Service"))?;
 
     client
         .subscribe_beam_throughput(request)

@@ -14,11 +14,11 @@ use async_graphql::Subscription;
 use async_graphql::{Context, Error, Object};
 use chrono::{DateTime, Utc};
 use rust_grpc_lib::auth::ForwardedToken;
+use rust_grpc_lib::tonic::{Code, Status};
 #[cfg(feature = "kafka")]
 use rust_pubsub_lib::{KafkaSubscriber, StringMessage, Subscriber};
 #[cfg(feature = "kafka")]
 use tokio_stream::{Stream, StreamExt};
-use tonic::{Code, Status};
 use tracing::error;
 use types::{AlarmGroup, AlarmGroupMetadatum, AlarmTimer, UserLayout};
 use uuid::Uuid;

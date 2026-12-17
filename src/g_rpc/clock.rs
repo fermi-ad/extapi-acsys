@@ -7,16 +7,17 @@ use crate::{
         },
     },
 };
-use rust_grpc_lib::auth::ForwardedToken;
+use rust_grpc_lib::{
+    auth::ForwardedToken,
+    tonic::{Response, Status, Streaming},
+};
 
 pub async fn subscribe(
     clock_config: &GrpcConfig, token: ForwardedToken, events: &[i32],
-) -> Result<tonic::Response<tonic::Streaming<EventInfo>>, tonic::Status> {
-    let mut client = ClockEventClient::from_endpoint_with_provider(
-        &clock_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "Clock Service"))?;
+) -> Result<Response<Streaming<EventInfo>>, Status> {
+    let mut client =
+        ClockEventClient::authenticated(&clock_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "Clock Service"))?;
 
     let req = SubscribeReq {
         events: events.to_vec(),

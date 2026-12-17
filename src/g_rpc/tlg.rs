@@ -11,16 +11,14 @@ use super::proto::services::tlg_placement::{
     tlg_placement_service_client::TlgPlacementServiceClient,
 };
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::{Response, Status};
+use rust_grpc_lib::tonic::{Response, Status};
 
 pub async fn get_version(
     tlg_config: &GrpcConfig, token: ForwardedToken,
 ) -> Result<String, Status> {
-    let mut client = TlgPlacementServiceClient::from_endpoint_with_provider(
-        &tlg_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "TLG Service"))?;
+    let mut client =
+        TlgPlacementServiceClient::authenticated(&tlg_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "TLG Service"))?;
 
     client
         .get_version(Empty {})
@@ -31,12 +29,11 @@ pub async fn get_version(
 pub async fn diagnostics(
     tlg_config: &GrpcConfig, token: ForwardedToken, devs: TlgDevices,
 ) -> Result<TlgPlacementResponse, Status> {
-    let mut client =
-        TlgPlacementMutationServiceClient::from_endpoint_with_provider(
-            &tlg_config.host_addr,
-            token,
-        )
-        .map_err(|err| handle_rpc_error(err, "TLG Mutation Service"))?;
+    let mut client = TlgPlacementMutationServiceClient::authenticated(
+        &tlg_config.host_addr,
+        token,
+    )
+    .map_err(|err| handle_rpc_error(err, "TLG Mutation Service"))?;
 
     client
         .diagnostics_inline(devs)
@@ -47,12 +44,11 @@ pub async fn diagnostics(
 pub async fn placement(
     tlg_config: &GrpcConfig, token: ForwardedToken, devs: TlgDevices,
 ) -> Result<TlgPlacementResponse, Status> {
-    let mut client =
-        TlgPlacementMutationServiceClient::from_endpoint_with_provider(
-            &tlg_config.host_addr,
-            token,
-        )
-        .map_err(|err| handle_rpc_error(err, "TLG Mutation Service"))?;
+    let mut client = TlgPlacementMutationServiceClient::authenticated(
+        &tlg_config.host_addr,
+        token,
+    )
+    .map_err(|err| handle_rpc_error(err, "TLG Mutation Service"))?;
 
     client
         .placement_inline(devs)

@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "extapi-acsys"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "async-graphql",
  "async-graphql-axum",
@@ -850,9 +850,8 @@ dependencies = [
  "futures-util",
  "headers",
  "http",
- "prost",
  "reqwest",
- "rust-env-var-lib",
+ "rust-env-var-lib 1.2.1",
  "rust-grpc-lib",
  "rust-pubsub-lib",
  "serde",
@@ -861,8 +860,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic",
- "tonic-prost",
  "tower",
  "tower-http 0.7.1",
  "tracing",
@@ -1100,8 +1097,8 @@ dependencies = [
 
 [[package]]
 name = "grpc-macro"
-version = "0.2.0"
-source = "git+https://github.com/fermi-ad/rust-grpc-lib?tag=v7.9.0#024a3edc72b56c9c3ee03d3833ae34642ac7cf61"
+version = "0.3.0"
+source = "git+https://github.com/fermi-ad/rust-grpc-lib?tag=v9.0.0#b0a8df109ec78aeeba2faf300ccdb96a5f980e67"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2323,9 +2320,9 @@ dependencies = [
 
 [[package]]
 name = "rdkafka"
-version = "0.39.0"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7956f9ac12b5712e50372d9749a3102f4810a8d42481c5eae3748d36d585bcf"
+checksum = "41efe6cce81066ae2e5ece4b64e8eee0602ef0f757506a04c0731c17d9dbd04f"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -2342,9 +2339,9 @@ dependencies = [
 
 [[package]]
 name = "rdkafka-sys"
-version = "4.10.0+2.12.1"
+version = "4.11.1+2.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e234cf318915c1059d4921ef7f75616b5219b10b46e9f3a511a15eb4b56a3f77"
+checksum = "88df612f0d688c1fe3a7926af3a5efbf53b9dc9f95843bb9acdeda0e9a868616"
 dependencies = [
  "cmake",
  "libc",
@@ -2451,7 +2448,7 @@ version = "0.4.0"
 source = "git+https://github.com/fermi-ad/rust-auth-lib?tag=v0.4.0#91952fc0fc7617847149add47526d4ae9b8eb0b0"
 dependencies = [
  "jsonwebtoken",
- "rust-env-var-lib",
+ "rust-env-var-lib 1.2.0",
  "serde",
  "serde_json",
  "tokio",
@@ -2467,26 +2464,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-env-var-lib"
+version = "1.2.1"
+source = "git+https://github.com/fermi-ad/rust-env-var-lib?tag=v1.2.1#3703bdc0a6ce2870227aa9bdd14c1144ece887ec"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
 name = "rust-grpc-lib"
-version = "7.9.0"
-source = "git+https://github.com/fermi-ad/rust-grpc-lib?tag=v7.9.0#024a3edc72b56c9c3ee03d3833ae34642ac7cf61"
+version = "9.0.0"
+source = "git+https://github.com/fermi-ad/rust-grpc-lib?tag=v9.0.0#b0a8df109ec78aeeba2faf300ccdb96a5f980e67"
 dependencies = [
  "grpc-macro",
+ "prost",
  "protoc-bin-vendored",
+ "regex",
  "rust-auth-lib",
- "rust-env-var-lib",
+ "rust-env-var-lib 1.2.0",
+ "tokio",
  "tonic",
+ "tonic-prost",
  "tonic-prost-build",
  "tracing",
 ]
 
 [[package]]
 name = "rust-pubsub-lib"
-version = "10.0.0"
-source = "git+https://github.com/fermi-ad/rust-pubsub-lib?tag=v10.0.0#186245983eb204124260495091d43f17587b146a"
+version = "10.0.2"
+source = "git+https://github.com/fermi-ad/rust-pubsub-lib?tag=v10.0.2#eacaae4235516917b909809b07089f33507b35dd"
 dependencies = [
  "rdkafka",
- "rust-env-var-lib",
+ "rust-env-var-lib 1.2.1",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -2529,7 +2538,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6725596c3f2c3a0aef021139e145d4eafe314a6623e4680ca83852b2c67ab2ba"
 dependencies = [
  "aws-lc-rs",
- "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
@@ -3163,7 +3171,6 @@ dependencies = [
  "socket2",
  "sync_wrapper",
  "tokio",
- "tokio-rustls",
  "tokio-stream",
  "tower",
  "tower-layer",

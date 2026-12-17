@@ -1,6 +1,6 @@
 [package]
 name = "extapi-acsys"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 
 [features]
@@ -8,7 +8,7 @@ default = ["kafka"]
 kafka = ["rust-pubsub-lib/kafka"]
 
 [build-dependencies]
-rust-grpc-lib = { git = "https://github.com/fermi-ad/rust-grpc-lib", tag = "v7.9.0", features = ["build"] }
+rust-grpc-lib = { git = "https://github.com/fermi-ad/rust-grpc-lib", tag = "v9.0.0", features = ["build"] }
 
 [dependencies]
 async-graphql = { version = "7", features = ["chrono", "dataloader"] }
@@ -24,25 +24,22 @@ futures = "0.3"
 futures-util = "0.3"
 headers = "0.4"
 http = "1"
-prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls", "json"] }
-rust-env-var-lib = { git = "https://github.com/fermi-ad/rust-env-var-lib", tag = "v1.2.0" }
-rust-grpc-lib = { git = "https://github.com/fermi-ad/rust-grpc-lib", tag = "v7.9.0" }
-rust-pubsub-lib = { git = "https://github.com/fermi-ad/rust-pubsub-lib", tag = "v10.0.0" }
+rust-env-var-lib = { git = "https://github.com/fermi-ad/rust-env-var-lib", tag = "v1.2.1" }
+rust-grpc-lib = { git = "https://github.com/fermi-ad/rust-grpc-lib", tag = "v9.0.0" }
+rust-pubsub-lib = { git = "https://github.com/fermi-ad/rust-pubsub-lib", tag = "v10.0.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = "0.7"
-tonic = { version = "0.14", features = ["tls-aws-lc"] }
-tonic-prost = "0.14"
 tower-http = { version = "0.7", features = ["cors", "compression-deflate", "decompression-deflate"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-rust-pubsub-lib = { git = "https://github.com/fermi-ad/rust-pubsub-lib", tag = "v10.0.0", features = ["testing-utils"] }
+rust-pubsub-lib = { git = "https://github.com/fermi-ad/rust-pubsub-lib", tag = "v10.0.2", features = ["testing-utils"] }
 serial_test = "4"
 tower = "0.5"
 

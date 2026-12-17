@@ -12,16 +12,14 @@ use crate::{
     },
 };
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::{Response, Status, Streaming};
+use rust_grpc_lib::tonic::{Response, Status, Streaming};
 
 pub async fn start_scan(
     scanner_config: &GrpcConfig, token: ForwardedToken, req: ScanRequest,
 ) -> Result<Response<Streaming<ScanResult>>, Status> {
-    let mut client = ScannerClient::from_endpoint_with_provider(
-        &scanner_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "Scanner"))?;
+    let mut client =
+        ScannerClient::authenticated(&scanner_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "Scanner"))?;
 
     client.start_scan(req).await
 }
@@ -29,11 +27,9 @@ pub async fn start_scan(
 pub async fn get_progress(
     scanner_config: &GrpcConfig, token: ForwardedToken, id: String,
 ) -> Result<Response<ScanProgress>, Status> {
-    let mut client = ScannerClient::from_endpoint_with_provider(
-        &scanner_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "Scanner"))?;
+    let mut client =
+        ScannerClient::authenticated(&scanner_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "Scanner"))?;
 
     client
         .get_progress(DetectorRequest { detector_id: id })
@@ -43,11 +39,9 @@ pub async fn get_progress(
 pub async fn abort_scan(
     scanner_config: &GrpcConfig, token: ForwardedToken, id: String,
 ) -> Result<Response<ScanProgress>, Status> {
-    let mut client = ScannerClient::from_endpoint_with_provider(
-        &scanner_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "Scanner"))?;
+    let mut client =
+        ScannerClient::authenticated(&scanner_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "Scanner"))?;
 
     client.abort_scan(DetectorRequest { detector_id: id }).await
 }
