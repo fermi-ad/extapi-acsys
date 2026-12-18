@@ -5,13 +5,13 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
+use rust_grpc_lib::tonic::{Request as RpcRequest, Response};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, oneshot},
     time::timeout,
 };
-use tonic::{Request as RpcRequest, Response};
 use tower::ServiceExt;
 
 use crate::graphql::{PARAMETER_PAGE_ENDPOINT, create_parameter_page_router};
@@ -50,7 +50,7 @@ fn check_token<T>(request: &RpcRequest<T>, token: &str) {
     );
 }
 
-#[tonic::async_trait]
+#[rust_grpc_lib::async_trait]
 impl ParameterPageService for TestUpstream {
     async fn list_pages(
         &self, request: RpcRequest<ListPagesRequest>,
@@ -155,7 +155,7 @@ async fn two_gateways_read_and_write_through_the_same_grpc_service() {
             Some((listener.accept().await.map(|(stream, _)| stream), listener))
         });
     let (stop, stopped) = oneshot::channel();
-    let server = tonic::transport::Server::builder()
+    let server = rust_grpc_lib::tonic::transport::Server::builder()
         .add_service(ParameterPageServiceServer::new(TestUpstream::default()))
         .serve_with_incoming_shutdown(incoming, async {
             let _ = stopped.await;

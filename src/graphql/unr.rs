@@ -16,7 +16,7 @@ use async_graphql::{
     dataloader::{DataLoader, HashMapCache},
 };
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::{Code, Status};
+use rust_grpc_lib::tonic::{Code, Status};
 use tracing::error;
 use uuid::Uuid;
 

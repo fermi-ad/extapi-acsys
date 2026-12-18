@@ -1,7 +1,7 @@
 # ------------------------
 # BUILD
 # ------------------------
-FROM adregistry.fnal.gov/dev-containers/rust:1.97.1 AS builder
+FROM adregistry.fnal.gov/dev-containers/rust:1.99.1 AS builder
 
 ARG GIT_TOKEN
 

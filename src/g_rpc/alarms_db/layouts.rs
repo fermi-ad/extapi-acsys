@@ -16,13 +16,13 @@ use crate::{
     },
 };
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::{Response, Status};
+use rust_grpc_lib::tonic::{Response, Status};
 
 /// Requests all [`UserLayouts`] from the database.
 pub async fn read_layouts(
     alarms_db_config: &GrpcConfig, token: ForwardedToken,
 ) -> Result<UserLayouts, Status> {
-    let mut client = UserLayoutsServiceClient::from_endpoint_with_provider(
+    let mut client = UserLayoutsServiceClient::authenticated(
         &alarms_db_config.host_addr,
         token,
     )
