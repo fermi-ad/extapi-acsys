@@ -103,6 +103,41 @@ fn upstream_disabled_when_var_blank() {
 
 #[test]
 #[serial]
+fn https_upstream_is_rejected_at_startup() {
+    let result = with_env(
+        &["BLM_GRPC_HOST"],
+        Some("HTTPS://blm.example"),
+        get_global_config,
+    );
+
+    let err = result.unwrap_err();
+    assert_eq!(
+        err,
+        ConfigError::HttpsUpstream {
+            var: "BLM_GRPC_HOST"
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "BLM_GRPC_HOST: https:// is not supported (gRPC TLS is disabled); \
+         use http://"
+    );
+}
+
+#[test]
+#[serial]
+fn http_upstream_is_accepted() {
+    let config = with_env(
+        &["BLM_GRPC_HOST"],
+        Some("http://blm.example:50051"),
+        global_config,
+    );
+
+    assert_eq!(enabled(&config.blm).host_addr, "http://blm.example:50051");
+}
+
+#[test]
+#[serial]
 fn startup_succeeds_with_no_upstreams_configured() {
     let vars = [
         "ALARMS_KAFKA_HOST",

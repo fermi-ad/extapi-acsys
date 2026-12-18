@@ -19,19 +19,26 @@ fn read_var(name: &str) -> Option<String> {
         .filter(|v| !v.trim().is_empty())
 }
 
+/// Whether `url` uses the `https` scheme, which this build cannot serve.
+fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
 /// Builds the global config from the environment.
 ///
 /// An upstream whose environment variable(s) are missing or blank is recorded
-/// as [`Upstream::Disabled`] and a warning is logged. Startup fails only for
-/// upstreams listed in `REQUIRED_UPSTREAMS`.
+/// as [`Upstream::Disabled`] and a warning is logged. Startup fails for
+/// upstreams listed in `REQUIRED_UPSTREAMS` and for any gRPC upstream address
+/// that uses `https://`.
 pub fn get_global_config() -> Result<Arc<ExtapiGlobalConfig>, ConfigError> {
-    let config = ExtapiGlobalConfig::from_env();
+    let config = ExtapiGlobalConfig::from_env()?;
     config.log_disabled_features();
     config.check_required(read_var(REQUIRED_UPSTREAMS_VAR).as_deref())?;
     Ok(Arc::new(config))
 }
 
-/// Startup failure caused by `REQUIRED_UPSTREAMS`.
+/// Startup failure caused by invalid upstream configuration.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
     /// Keys in `REQUIRED_UPSTREAMS` that name no known upstream. Rejected so
@@ -42,6 +49,9 @@ pub enum ConfigError {
     },
     /// Required upstreams whose environment variables are missing or blank.
     MissingRequiredUpstreams(Vec<Disabled>),
+    /// A gRPC upstream address uses `https://`. Tonic is built without TLS, so
+    /// it would connect in cleartext and forward bearer tokens unencrypted.
+    HttpsUpstream { var: &'static str },
 }
 
 impl fmt::Display for ConfigError {
@@ -71,6 +81,11 @@ impl fmt::Display for ConfigError {
                     details.join("; ")
                 )
             }
+            Self::HttpsUpstream { var } => write!(
+                f,
+                "{var}: https:// is not supported (gRPC TLS is disabled); \
+                 use http://"
+            ),
         }
     }
 }
@@ -125,9 +140,12 @@ pub struct ExtapiGlobalConfig {
 }
 
 impl ExtapiGlobalConfig {
-    fn from_env() -> Self {
-        Self {
-            alarms_db: GrpcConfig::optional("Alarms DB", "GRPC_ALARMS_DB_HOST"),
+    fn from_env() -> Result<Self, ConfigError> {
+        Ok(Self {
+            alarms_db: GrpcConfig::optional(
+                "Alarms DB",
+                "GRPC_ALARMS_DB_HOST",
+            )?,
             #[cfg(feature = "kafka")]
             alarms_kafka: KafkaConfig::optional(
                 "Alarms Kafka",
@@ -137,22 +155,22 @@ impl ExtapiGlobalConfig {
             alarms_svc: GrpcConfig::optional(
                 "Alarms service",
                 "GRPC_ALARMS_SERVICE_HOST",
-            ),
-            blm: GrpcConfig::optional("BLM", "BLM_GRPC_HOST"),
-            clock: GrpcConfig::optional("Clock", "CLOCK_GRPC_HOST"),
-            devdb: GrpcConfig::optional("DevDB", "DEVDB_GRPC_HOST"),
+            )?,
+            blm: GrpcConfig::optional("BLM", "BLM_GRPC_HOST")?,
+            clock: GrpcConfig::optional("Clock", "CLOCK_GRPC_HOST")?,
+            devdb: GrpcConfig::optional("DevDB", "DEVDB_GRPC_HOST")?,
             mi8_autotune: GrpcConfig::optional(
                 "MI8 Autotune",
                 "MI8_AUTOTUNE_GRPC_HOST",
-            ),
+            )?,
             parameter_page: GrpcConfig::optional(
                 "Parameter pages",
                 "PARAMETER_PAGE_GRPC_HOST",
-            ),
-            tlg: GrpcConfig::optional("TLG", "TLG_GRPC_HOST"),
-            unr: GrpcConfig::optional("UNR", "UNR_GRPC_HOST"),
-            wscan: GrpcConfig::optional("Wire Scanner", "SCANNER_GRPC_HOST"),
-        }
+            )?,
+            tlg: GrpcConfig::optional("TLG", "TLG_GRPC_HOST")?,
+            unr: GrpcConfig::optional("UNR", "UNR_GRPC_HOST")?,
+            wscan: GrpcConfig::optional("Wire Scanner", "SCANNER_GRPC_HOST")?,
+        })
     }
 
     /// Every upstream as `(REQUIRED_UPSTREAMS key, disabled reason)`. This is
@@ -229,13 +247,17 @@ pub struct GrpcConfig {
 }
 impl GrpcConfig {
     /// Reads the host from `host_addr_var`. A missing or blank var disables the
-    /// feature instead of failing startup.
+    /// feature instead of failing startup. An `https://` address is an error
+    /// because gRPC TLS is not available.
     fn optional(
         feature: &'static str, host_addr_var: &'static str,
-    ) -> Upstream<Self> {
+    ) -> Result<Upstream<Self>, ConfigError> {
         match read_var(host_addr_var) {
-            Some(host_addr) => Upstream::Enabled(GrpcConfig { host_addr }),
-            None => Upstream::disabled(feature, [host_addr_var]),
+            Some(host_addr) if is_https(&host_addr) => {
+                Err(ConfigError::HttpsUpstream { var: host_addr_var })
+            }
+            Some(host_addr) => Ok(Upstream::Enabled(GrpcConfig { host_addr })),
+            None => Ok(Upstream::disabled(feature, [host_addr_var])),
         }
     }
 }
