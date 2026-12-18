@@ -87,16 +87,27 @@ pub async fn set_device(
     conn: &Connection, session_id: Option<String>, device: String,
     value: device::Value,
 ) -> _TonicQueryResult<Vec<i32>> {
+    set_devices(conn, session_id, vec![(device, value)]).await
+}
+
+// Batch version of `set_device`. Sends N settings in a single `ApplySettings()`
+// transaction and returns one ACNET status code per setting, in the same order
+// as the input. Used by the `setDevices` and `digitalControl` mutations.
+
+pub async fn set_devices(
+    conn: &Connection, session_id: Option<String>,
+    settings: Vec<(String, device::Value)>,
+) -> _TonicQueryResult<Vec<i32>> {
     use tonic::{IntoRequest, metadata::MetadataValue};
 
-    // Build the setting request. This function only sets one device, so the
-    // request only has a 1-element array containing the setting.
-
     let mut req = SettingList {
-        setting: vec![Setting {
-            device,
-            value: Some(value),
-        }],
+        setting: settings
+            .into_iter()
+            .map(|(device, value)| Setting {
+                device,
+                value: Some(value),
+            })
+            .collect(),
     }
     .into_request();
 

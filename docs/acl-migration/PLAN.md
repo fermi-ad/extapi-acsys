@@ -144,8 +144,8 @@ and we continue with the next unblocked one.
 
 | # | Command | Category | Complexity | Needs DB? | GraphQL shape | Status |
 | - | ------- | -------- | ---------- | --------- | ------------- | ------ |
-| 1 | `digital_control` (+ `on`/`off`/`reset`/… control strings) | PORT | 3 (Tier 1) | no (DPM) | `digitalControl` mutation | **PILOT #1** |
-| 2 | `set_list` (batch set) | PORT | 2 (Tier 1) | no (DPM) | `setDevices` mutation; deprecate `setDevice` (D21) | **PILOT #2** |
+| 1 | `digital_control` (+ `on`/`off`/`reset`/… control strings) | PORT | 3 (Tier 1) | no (DPM) | `digitalControl` mutation | **DONE** (pilot #1; **possibly redundant** with `setDevices`, D28 — revisit post-migration) |
+| 2 | `set_list` (batch set) | PORT | 2 (Tier 1) | no (DPM) | `setDevices` mutation; deprecate `setDevice` (D21) | **DONE** (pilot #2) |
 | 3 | device-list filters (every command) | PORT | 4 (Tier 1) | devdb | `DeviceFilter` on `/devdb` + `/acsys` convenience (D10/D20/D24) | TODO |
 | 4 | `ramp` | PORT | 8 (Tier 1) | no (DPM) | `startRamp`/`cancelRamp`/`rampProgress` (D14/D19) | DESIGN |
 | 5 | `logger_get` | MERGE | 4 (Tier 2) | no (DPM logger) | `loggerData` query via D22 `logger` source | TODO |
@@ -210,6 +210,7 @@ Decisions (full text and consequences in [`COMMANDS.md`](COMMANDS.md#decisions-f
 - **D25** Alarm snooze: support the extra snooze types (duration, end date). The GraphQL service will eventually support it; tracked as an alarms-service dependency.
 - **D26** Alarm logging / "used" flags: **drop**. No API.
 - **D27** Clock-event `trigger` and enable/disable are **in scope for later** — the clock system is being updated. Marked BLOCKED until its proto exists.
+- **D28** `digitalControl` is **possibly redundant** with `setDevices` (DPM translates the command-string argument). Keep for now; revisit in the post-migration cleanup of redundant commands. Its extra arguments may justify keeping it — decision deferred.
 
 Open questions are listed at the end of `COMMANDS.md`.
 
@@ -254,3 +255,25 @@ Open questions are listed at the end of `COMMANDS.md`.
   **#1 `digitalControl`**, **#2 `setDevices`** (both Tier 1, DPM-only, unblocked).
   `deltaSet` blocked on the DPM delta TO-DO (D17); clock/TLG blocked by D27.
   Next: Phase 3 — implement the two pilots end to end.
+- 2026-12-18: **Phase 3 pilots implemented.** `digitalControl` and `setDevices`
+  mutations added to `/acsys` (`ACSysMutations`), backed by a new batch
+  `dpm::set_devices` helper. `setDevice` marked deprecated (D21). New input/output
+  types and shared helpers in `src/graphql/acsys/types.rs`; 6 unit tests added.
+  `cargo build`, `cargo test` (247 passed), `cargo clippy`, `cargo fmt` all clean
+  (built with `--no-default-features` because `cmake` is unavailable for the
+  default `kafka` feature on this machine). Design notes in
+  `docs/acl-migration/commands/{digitalControl,setDevices}.md`. Next: pilot
+  retrospective, then Phase 4.
+- 2026-12-21: Owner flagged `digitalControl` as **possibly redundant** with
+  `setDevices` (DPM translates the command-string argument), recorded as **D28**.
+  Kept for now; revisit in the post-migration cleanup of redundant commands.
+  Marked in `COMMANDS.md` (D28), `PLAN.md` (decisions log + progress tracker),
+  the `digitalControl` design note, and the resolver doc comment.
+- 2026-12-21: Fixed an error-handling bug in the batch-set helper. `apply_settings`
+  previously collapsed **all** failures into `None`, so the `setDevices` /
+  `digitalControl` resolvers reported every DPM gRPC error (timeout, auth
+  rejection, internal error) as "DPM returned a different number of statuses".
+  Now a gRPC failure surfaces as `DPM set failed: <tonic status>` and the
+  length-mismatch message is reserved for the wrong-status-count case. Added a
+  test asserting the two messages stay distinct. `cargo build`, `cargo test`
+  (248 passed), `cargo clippy`, `cargo fmt` clean.

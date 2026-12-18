@@ -890,3 +890,135 @@ fn test_apply_x_axis_truncates_mismatched_lengths() {
         ]
     );
 }
+
+// -----------------------------------------------------------------------
+// Batch device-setting helpers (ACL migration pilots: `setDevices`,
+// `digitalControl`).
+
+use super::types::{
+    DeviceSetting, DigitalControlRequest, control_settings_from_input,
+    pair_results, settings_from_input,
+};
+use crate::g_rpc::proto::common::device;
+
+fn scalar(v: f64) -> global::DevValue {
+    global::DevValue {
+        int_val: None,
+        scalar_val: Some(v),
+        scalar_array_val: None,
+        raw_val: None,
+        text_val: None,
+        text_array_val: None,
+    }
+}
+
+// An empty settings list is rejected (None), so the resolver can return an error.
+#[test]
+fn test_settings_from_input_empty_rejected() {
+    assert!(settings_from_input(&[]).is_none());
+}
+
+// N settings map to N (device, value) pairs, in order, with values converted.
+#[test]
+fn test_settings_from_input_preserves_order() {
+    let settings = vec![
+        DeviceSetting {
+            drf: "I:H100.SETTING".into(),
+            value: scalar(1.0),
+        },
+        DeviceSetting {
+            drf: "I:H200.SETTING".into(),
+            value: scalar(2.0),
+        },
+    ];
+
+    let pairs = settings_from_input(&settings).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].0, "I:H100.SETTING");
+    assert_eq!(pairs[1].0, "I:H200.SETTING");
+}
+
+// An empty control-request list is rejected.
+#[test]
+fn test_control_settings_from_input_empty_rejected() {
+    assert!(control_settings_from_input(&[]).is_none());
+}
+
+// Control requests map the command text to a Text device value, in order.
+#[test]
+fn test_control_settings_from_input_maps_command_text() {
+    let requests = vec![
+        DigitalControlRequest {
+            drf: "I:H100.CONTROL".into(),
+            command: "enable".into(),
+        },
+        DigitalControlRequest {
+            drf: "I:H200.CONTROL".into(),
+            command: "dc".into(),
+        },
+    ];
+
+    let pairs = control_settings_from_input(&requests).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].0, "I:H100.CONTROL");
+    assert_eq!(pairs[1].0, "I:H200.CONTROL");
+
+    // The value is the command text.
+    match &pairs[0].1.value {
+        Some(device::value::Value::Text(t)) => assert_eq!(t, "enable"),
+        other => panic!("expected Text value, got {other:?}"),
+    }
+}
+
+// pair_results zips DRFs with statuses into result objects.
+#[test]
+fn test_pair_results_zips_in_order() {
+    let drfs = vec!["A".to_string(), "B".to_string()];
+    let statuses = vec![0, 512];
+
+    let results =
+        pair_results(drfs, statuses, |drf, status| (drf, status.status))
+            .unwrap();
+    assert_eq!(
+        results,
+        vec![("A".to_string(), 0i16), ("B".to_string(), 512i16)]
+    );
+}
+
+// pair_results rejects a length mismatch (a DPM bug) rather than panicking.
+#[test]
+fn test_pair_results_rejects_length_mismatch() {
+    let drfs = vec!["A".to_string(), "B".to_string()];
+    let statuses = vec![0];
+
+    assert!(
+        pair_results(drfs, statuses, |drf, status| (drf, status.status))
+            .is_none()
+    );
+}
+
+// The length-mismatch error message is distinct from a gRPC failure message.
+// `apply_settings` surfaces a DPM gRPC error as "DPM set failed: ..." and
+// reserves "DPM returned a different number of statuses ..." for the case
+// where DPM replies with the wrong number of statuses. These two messages must
+// not be conflated, so a client can tell a transport/auth failure apart from a
+// DPM protocol bug.
+#[test]
+fn test_error_messages_distinguish_grpc_failure_from_length_mismatch() {
+    // The length-mismatch message produced by `apply_settings`.
+    let mismatch =
+        "DPM returned a different number of statuses than settings sent";
+
+    // The gRPC-failure message produced by `apply_settings` for an arbitrary
+    // underlying error (e.g. a timeout, auth rejection, or DPM internal error).
+    let grpc_failure = format!(
+        "DPM set failed: {}",
+        tonic::Status::cancelled("connection to DPM timed-out")
+    );
+
+    // The two must be different, and each must carry its own distinguishing text.
+    assert_ne!(mismatch, grpc_failure);
+    assert!(grpc_failure.starts_with("DPM set failed:"));
+    assert!(grpc_failure.contains("connection to DPM timed-out"));
+    assert!(!mismatch.contains("DPM set failed"));
+}

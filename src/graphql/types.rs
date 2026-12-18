@@ -133,7 +133,7 @@ pub struct DataReply {
     pub data: Vec<DataInfo>,
 }
 
-#[derive(InputObject)]
+#[derive(InputObject, Clone, Debug)]
 pub struct DevValue {
     pub int_val: Option<i32>,
     pub scalar_val: Option<f64>,

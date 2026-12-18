@@ -259,9 +259,12 @@ impl ACSysMutations {
     #[doc = "Sends a setting to a device.
 
 Not all devices can be set -- most are read-only. To be able to set a \
-device, your SSO account must be associated with every device you may \
-want to set."]
+ device, your SSO account must be associated with every device you may \
+ want to set."]
     #[instrument(skip(self, ctxt, value))]
+    #[graphql(
+        deprecation = "Use setDevices, which sets many devices in one call."
+    )]
     async fn set_device(
         &self, ctxt: &Context<'_>,
         #[graphql(
@@ -291,6 +294,93 @@ want to set."]
             }),
             Err(e) => Err(Error::new(format!("{}", e).as_str())),
         }
+    }
+
+    #[doc = "Sets many devices in a single call.
+
+This replaces ACL's `set_list` and is the batch form of `setDevice`. Each \
+ entry carries its own DRF entity and value, and each device gets its own \
+ status in the reply, so one rejected device does not fail the whole batch. \
+ Not all devices can be set -- most are read-only. To be able to set a \
+ device, your SSO account must be associated with every device you set."]
+    #[instrument(skip(self, ctxt, settings))]
+    async fn set_devices(
+        &self, ctxt: &Context<'_>,
+        #[graphql(
+            desc = "The settings to apply. Each entry is a DRF entity and the \
+      value to write to it."
+        )]
+        settings: Vec<types::DeviceSetting>,
+    ) -> Result<Vec<types::SettingResult>> {
+        let pairs = types::settings_from_input(&settings).ok_or_else(|| {
+            Error::new("setDevices requires at least one setting")
+        })?;
+
+        let drfs: Vec<String> =
+            settings.iter().map(|s| s.drf.clone()).collect();
+        let token = ctxt.data::<AuthInfo>()?.token();
+        let now = tokio::time::Instant::now();
+
+        let results = types::apply_settings(
+            ctxt.data::<Connection>().unwrap(),
+            token,
+            pairs,
+            drfs,
+            |drf, status| types::SettingResult { drf, status },
+        )
+        .await?;
+
+        info!("done in {} μs", now.elapsed().as_micros());
+
+        Ok(results)
+    }
+
+    #[doc = "Sends control command text to one or more devices.
+
+This replaces ACL's `digital_control` and the plain control strings of \
+ `set` (`enable`, `disable`, `enable_alarm`, `bypass_alarm`, `enable_abort`, \
+ `abort_inhibit`, `enable_display`, `disable_display`, `dc`, `ramp`). Each \
+ entry pairs a DRF entity with the control command text; DPM maps the text \
+ to the raw value on the device's control property. The ACNET-structure \
+ field access (`on`/`off`/`reset`/`positive`/`negative`/`polarity`/ \
+ `ramp_mode`/`toggle`/`turn`/`activate`/`deactivate`) is not here -- those \
+ are reached through DRF and the JSON-object value union.
+
+NOTE: this mutation is possibly redundant with `setDevices`, since DPM \
+ already knows how to translate the command-string argument to the digital \
+ control command. It is kept for now and will be revisited in the \
+ post-migration cleanup of redundant commands (decision D28)."]
+    #[instrument(skip(self, ctxt, requests))]
+    async fn digital_control(
+        &self, ctxt: &Context<'_>,
+        #[graphql(
+            desc = "The control requests to apply. Each entry is a DRF entity \
+      and the control command text to send to it."
+        )]
+        requests: Vec<types::DigitalControlRequest>,
+    ) -> Result<Vec<types::DigitalControlResult>> {
+        let pairs =
+            types::control_settings_from_input(&requests).ok_or_else(|| {
+                Error::new("digitalControl requires at least one request")
+            })?;
+
+        let drfs: Vec<String> =
+            requests.iter().map(|r| r.drf.clone()).collect();
+        let token = ctxt.data::<AuthInfo>()?.token();
+        let now = tokio::time::Instant::now();
+
+        let results = types::apply_settings(
+            ctxt.data::<Connection>().unwrap(),
+            token,
+            pairs,
+            drfs,
+            |drf, status| types::DigitalControlResult { drf, status },
+        )
+        .await?;
+
+        info!("done in {} μs", now.elapsed().as_micros());
+
+        Ok(results)
     }
 
     #[doc = "Add/Update a plot configuration"]

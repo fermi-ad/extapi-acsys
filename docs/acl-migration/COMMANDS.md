@@ -212,6 +212,7 @@ Round 4 (2026-12-18):
 | D25 | Alarm snooze: support the extra snooze types (duration, end date). The GraphQL service will eventually support it. | `snoozeAlarms` gains a snooze-type argument (duration and/or end date) once the alarms service exposes it. Tracked as an alarms-service dependency, not a blocker for the pilots. |
 | D26 | Alarm logging / "used" flags (`analog_logging`, `alarm_used`, …): **drop**. | No API, no control string. Remove from scope entirely. |
 | D27 | Clock-event `trigger` and enable/disable are **in scope for later** — the clock system is being updated. | Mark both **BLOCKED** until the new clock service's proto exists. No gRPC proposal drafted now; revisit when the clock update lands. |
+| D28 | `digitalControl` is **possibly redundant** with `setDevices`: DPM already knows how to translate the command-string argument to the digital-control command, so `setDevices` can accomplish the same thing. | Keep `digitalControl` for now (it is pilot #1 and already implemented). **Revisit after the ACL migration is complete**: review all commands that turned out redundant. `digitalControl`'s extra arguments (e.g. `onlyIfNeeded`/`/check_status`) may give it enough flexibility to keep; the decision is deferred to the post-migration cleanup. |
 
 ### Effects on the inventory
 
