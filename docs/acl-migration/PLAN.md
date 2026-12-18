@@ -144,7 +144,26 @@ and we continue with the next unblocked one.
 
 | # | Command | Category | Complexity | Needs DB? | GraphQL shape | Status |
 | - | ------- | -------- | ---------- | --------- | ------------- | ------ |
-|   |         |          |            |           |               |        |
+| 1 | `digital_control` (+ `on`/`off`/`reset`/… control strings) | PORT | 3 (Tier 1) | no (DPM) | `digitalControl` mutation | **PILOT #1** |
+| 2 | `set_list` (batch set) | PORT | 2 (Tier 1) | no (DPM) | `setDevices` mutation; deprecate `setDevice` (D21) | **PILOT #2** |
+| 3 | device-list filters (every command) | PORT | 4 (Tier 1) | devdb | `DeviceFilter` on `/devdb` + `/acsys` convenience (D10/D20/D24) | TODO |
+| 4 | `ramp` | PORT | 8 (Tier 1) | no (DPM) | `startRamp`/`cancelRamp`/`rampProgress` (D14/D19) | DESIGN |
+| 5 | `logger_get` | MERGE | 4 (Tier 2) | no (DPM logger) | `loggerData` query via D22 `logger` source | TODO |
+| 6 | `restore` / `saverestore_get` | MERGE | 4 (Tier 2) | no (DPM sr) | `setDevices`/read with D22 `saveRestore` source | TODO |
+| 7 | `delta_set`/`increment`/`decrement` | PORT | BLOCKED | no (DPM) | `deltaSet` | **BLOCKED-DB** (DPM delta TO-DO, D17) |
+| 8 | `error_text` | PORT-DB | 3 (Tier 3) | devdb | `errorText`/`errors(filter:)` | TODO |
+| 9 | `show` | PORT-DB | 6 (Tier 3) | devdb | `/devdb` `device(name:)` selectable fields | TODO |
+| 10 | `node_info` | PORT-DB | 6 (Tier 3) | devdb | `/devdb` `node(name:)` + `nodes(filter:)` (D9) | TODO |
+| 11 | `list`/`node_list` selection | PORT-DB | 4 (Tier 3) | devdb | `devices`/`nodes(filter:)`; format string not ported | TODO |
+| 12 | `*_log` (audit/error/alarm/… history) | PORT-DB | 4 (Tier 3) | DB log svc | one generic paginated log query | TODO |
+| 13 | `alarm_info`/`bypassed_alarms`/`alarm_log` filters+history | PORT-DB | 4 (Tier 3) | alarms svc | filters on `alarmsSnapshot`/`alarms` + alarm-history query | TODO |
+| 14 | `alarm_clear`, `alarm_message` | PORT | privileged | alarms svc | `/alarms` mutations | TODO |
+| 15 | save/restore (`save`,`sr_dir`,`sr_set`,`save_set`), DB records (`dbset`,`update_db_setting`,`download`,`fe_download_list`), setting history/log | PORT-DB | privileged | save/restore + devdb-write svc | new `/saverestore`, devdb writes | PORT-LATER |
+| 16 | clock/TLG (`event_info`,`tlg_*`,`booster_turns`,`mdat_info`), `trigger` | PORT-DB | privileged | clock svc | `/tlg` + clock | **BLOCKED** (D27) / PORT-LATER |
+| 17 | `beam_switch` | PORT-DB | privileged | beam-switch svc | new | PORT-LATER |
+| 18 | node/process control (`ping`,`reboot`,`restart`,`clear`,`check`,`acnet_request`) | PORT-LATER | privileged | node svc | new | PORT-LATER |
+| — | `read_struct`/`set_struct`, `read_field`/`set_field`, `status_list`, `nominal_mask`, `on`-family field access | SKIP | — | — | DRF + JSON object (D23) | SKIP |
+| — | SDA (`sda_*`), report formatting, language constructs, I/O redirect | SKIP | — | — | — | SKIP |
 
 ## gRPC proposals outstanding
 
@@ -152,8 +171,13 @@ Includes **DPM** changes (D6) as well as DB-access services.
 
 | Proposal | Needed by commands | Sent to | Status |
 | -------- | ------------------ | ------- | ------ |
-| DPM: typed data-source parameter (sr, logger, snapshot, db, memory; **not** sda: obsolete) | `read` family | DPM team | not yet drafted |
+| DPM: typed data-source parameter — **D22 scope: `live`, `saveRestore{fileNumber or symbolic name}`, `logger{start,end[,node,accuracy]}`** (snapshot/db/memory deferred; sda obsolete) | `read` family, `logger_get`, `restore`, `saverestore_get` | DPM team | not yet drafted |
 | **DPM TO-DO:** delta setting (`delta_set`/`increment`/`decrement`): apply a signed delta atomically, clamp to optional min/max, report normal/truncated/suppressed + actual setting/delta | `deltaSet` | DPM team | not yet drafted. **Blocks `deltaSet`.** |
+| devdb: `device(name:)` selectable fields + `devices(filter:)` + `node(name:)`/`nodes(filter:)` + `errorText`/`errors(filter:)` | `show`, `list`, `node_info`, `error_text`, `DeviceFilter` | devdb team | not yet drafted |
+| alarms: filters on snapshot/subscription + paginated alarm-history query + `alarmClear`/`alarmMessage` | `alarm_info`, `bypassed_alarms`, `alarm_log`, `alarm_clear`, `alarm_message` | alarms team | not yet drafted |
+| DB log service: one generic paginated log query (time range + filter + pagination), one field per log | all `*_log` commands | DB team | not yet drafted |
+| save/restore + devdb-write services (privileged) | `save`, `sr_dir`, `sr_set`, `save_set`, `dbset`, `update_db_setting`, `download`, `fe_download_list`, setting history/log | save/restore + devdb teams | not yet drafted. PORT-LATER. |
+| clock/TLG service (being updated) | `event_info`, `tlg_*`, `booster_turns`, `mdat_info`, `trigger` | clock team | **BLOCKED** (D27) until the clock update lands |
 
 ## Open questions / decisions log
 
@@ -223,3 +247,10 @@ Open questions are listed at the end of `COMMANDS.md`.
   flags dropped; clock trigger/enable deferred until the clock system update
   lands. **All open questions are now answered.** Next: pass 2 on the remaining
   domain groups, then Phase 2 ranking.
+- 2026-12-18: **Pass 2 complete** for all remaining domain groups (alarms, data
+  stores, clock/TLG, database/metadata, audit/history logs, node/process control)
+  and **Phase 2 ranking done**. Findings recorded in `COMMANDS.md`; progress
+  tracker and gRPC-proposals table filled in `PLAN.md`. Pilots confirmed:
+  **#1 `digitalControl`**, **#2 `setDevices`** (both Tier 1, DPM-only, unblocked).
+  `deltaSet` blocked on the DPM delta TO-DO (D17); clock/TLG blocked by D27.
+  Next: Phase 3 — implement the two pilots end to end.
