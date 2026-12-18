@@ -1,9 +1,10 @@
 //! Optional upstream dependencies.
 //!
 //! An [`Upstream<T>`] is either `Enabled` with its configuration, or `Disabled`
-//! because its environment variable(s) were missing/blank. Disabled upstreams
-//! never fail startup (unless listed in `REQUIRED_UPSTREAMS`); they fail *per
-//! request* with a [`FeatureDisabled`] error.
+//! because its environment variable(s) were missing, blank or invalid.
+//! Disabled upstreams never fail startup (unless listed in
+//! `REQUIRED_UPSTREAMS`); they fail *per request* with a [`FeatureDisabled`]
+//! error.
 
 use tracing::warn;
 
@@ -12,17 +13,30 @@ use tracing::warn;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disabled {
     pub feature: &'static str,
+    /// The variables that are missing or blank, or the one that is invalid
+    /// when `invalid` is set.
     pub missing_vars: Vec<&'static str>,
+    /// Why the variable is set but unusable, if that is the cause.
+    pub invalid: Option<&'static str>,
 }
 
 impl Disabled {
-    /// Emits one structured warning naming the feature and its missing vars.
+    /// Emits one structured warning naming the feature, its variables and,
+    /// for an invalid value, the reason.
     pub fn warn(&self) {
-        warn!(
-            feature = self.feature,
-            missing_env = %self.missing_vars.join(","),
-            "environment variable not set or blank; feature disabled"
-        );
+        match self.invalid {
+            Some(reason) => warn!(
+                feature = self.feature,
+                env = %self.missing_vars.join(","),
+                reason,
+                "environment variable is invalid; feature disabled"
+            ),
+            None => warn!(
+                feature = self.feature,
+                missing_env = %self.missing_vars.join(","),
+                "environment variable not set or blank; feature disabled"
+            ),
+        }
     }
 }
 
@@ -40,6 +54,18 @@ impl<T> Upstream<T> {
         Self::Disabled(Disabled {
             feature,
             missing_vars: missing_vars.into_iter().collect(),
+            invalid: None,
+        })
+    }
+
+    /// Disables the feature because `var` is set to an unusable value.
+    pub fn invalid(
+        feature: &'static str, var: &'static str, reason: &'static str,
+    ) -> Self {
+        Self::Disabled(Disabled {
+            feature,
+            missing_vars: vec![var],
+            invalid: Some(reason),
         })
     }
 

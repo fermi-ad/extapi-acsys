@@ -103,25 +103,20 @@ fn upstream_disabled_when_var_blank() {
 
 #[test]
 #[serial]
-fn https_upstream_is_rejected_at_startup() {
-    let result = with_env(
+fn https_upstream_is_disabled_without_failing_startup() {
+    let config = with_env(
         &["BLM_GRPC_HOST"],
         Some("HTTPS://blm.example"),
-        get_global_config,
+        global_config,
     );
 
-    let err = result.unwrap_err();
-    assert_eq!(
-        err,
-        ConfigError::HttpsUpstream {
-            var: "BLM_GRPC_HOST"
-        }
-    );
-    assert_eq!(
-        err.to_string(),
-        "BLM_GRPC_HOST: https:// is not supported (gRPC TLS is disabled); \
-         use http://"
-    );
+    let info = config.blm.disabled_info().expect("blm is disabled");
+    assert_eq!(info.feature, "BLM");
+    assert_eq!(info.missing_vars, ["BLM_GRPC_HOST"]);
+    assert_eq!(info.invalid, Some(HTTPS_UNSUPPORTED));
+    assert!(config.blm.require().is_err());
+    // Other upstreams are unaffected.
+    assert!(config.tlg.require().is_ok());
 }
 
 #[test]
@@ -134,6 +129,22 @@ fn http_upstream_is_accepted() {
     );
 
     assert_eq!(enabled(&config.blm).host_addr, "http://blm.example:50051");
+}
+
+#[test]
+#[serial]
+fn required_upstream_with_https_address_fails_startup() {
+    let result =
+        with_env(&["BLM_GRPC_HOST"], Some("https://blm.example"), || {
+            with_env(&["REQUIRED_UPSTREAMS"], Some("blm"), get_global_config)
+        });
+
+    let err = result.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "required upstream(s) not configured: BLM (BLM_GRPC_HOST: https:// \
+         is not supported (gRPC TLS is disabled); use http://)"
+    );
 }
 
 #[test]
@@ -239,10 +250,12 @@ fn required_upstreams_report_every_missing_upstream() {
             Disabled {
                 feature: "DevDB",
                 missing_vars: vec!["DEVDB_GRPC_HOST"],
+                invalid: None,
             },
             Disabled {
                 feature: "UNR",
                 missing_vars: vec!["UNR_GRPC_HOST"],
+                invalid: None,
             },
         ])
     );
