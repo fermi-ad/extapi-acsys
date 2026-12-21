@@ -34,13 +34,12 @@ The following variables exist for configuring the service at runtime:
 - `BLM_GRPC_HOST` -> Hostname for the BLM gRPC service
 - `CLOCK_GRPC_HOST` -> Hostname for the clock gRPC service
 - `DEVDB_GRPC_HOST` -> Hostname for the DevDB gRPC service
-- `DPM_GRPC_HOST` -> Hostname for the DPM gRPC service
 - `GRAPHQL_PORT` -> Port for clients to connect via GraphQL to this service
 - `GRPC_ALARMS_DB_HOST` -> Hostname for the Alarms DB Access gRPC service
 - `GRPC_ALARMS_SERVICE_HOST` -> Hostname for the Alarms gRPC service
 - `PARAMETER_PAGE_GRPC_HOST` -> URL of the parameter page gRPC service
 - `MI8_AUTOTUNE_GRPC_HOST` -> Hostname for the MI8 Autotune gRPC service
-- `REQUIRED_UPSTREAMS` -> Optional comma-separated list of upstreams that must be configured for the service to start (see below)
+- `REQUIRED_UPSTREAMS` -> Optional comma-separated list of upstreams that must be configured at startup and reachable for readiness (see below)
 - `RUST_LOG` -> The default logging environment variable from Rust. Can be configured to log specific crates/modules at different levels from the global default.
 - `SCANNER_GRPC_HOST` -> Hostname for the wire scanner gRPC service
 - `TLG_GRPC_HOST` -> Hostname for the TLG gRPC service
@@ -73,7 +72,13 @@ To keep fail-fast behavior for upstreams a deployment cannot run without, list t
 REQUIRED_UPSTREAMS=devdb,unr,clock
 ```
 
-Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`, `blm`, `clock`, `devdb`, `mi8_autotune`, `parameter_page`, `tlg`, `unr`, `wscan`. If any listed upstream is missing, the service logs every missing variable and exits with a non-zero status. An unknown key is also a startup error, so a typo cannot silently drop a requirement. Unset or blank means nothing is required.
+Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`, `blm`, `clock`, `devdb`, `dpm`, `mi8_autotune`, `parameter_page`, `tlg`, `unr`, `wscan`. If any listed upstream is missing its configuration, the service logs every missing variable and exits with a non-zero status. An unknown key is also a startup error, so a typo cannot silently drop a requirement. Unset or blank means nothing is required.
+
+### Health probes
+
+`GET /healthz` returns `200` if the HTTPS listener can serve the request, regardless of upstream status. `GET /readyz` returns `200` after initialization when nothing is required, or after a successful check of all `REQUIRED_UPSTREAMS`. It returns `503` while waiting for the first successful check, after a failed check, or when results are at least 30 seconds old. Checks run in the background every 10 seconds with a 2-second deadline. Neither endpoint requires authentication.
+
+Setting `REQUIRED_UPSTREAMS=dpm` checks the same built-in pool ACSys uses and requires only one reachable member. No DPM environment variable is needed. A full pool outage removes the gateway from readiness but does not trigger a liveness restart. The gRPC checks use the standard health service when available; an unimplemented health RPC proves only HTTP/2 reachability, not application health. If Kafka is required, readiness checks metadata for the configured topic without consuming messages.
 
 ### Parameter pages
 

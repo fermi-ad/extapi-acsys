@@ -9,6 +9,7 @@ use tracing_subscriber::{
 mod config;
 mod g_rpc;
 mod graphql;
+mod health;
 
 #[derive(Parser)]
 #[command(about = "GraphQL API server")]

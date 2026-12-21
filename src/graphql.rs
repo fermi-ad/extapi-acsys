@@ -15,6 +15,7 @@ use crate::{
             api::{GrpcUnrApi, UnrApi},
         },
     },
+    health,
 };
 use async_graphql::{EmptyMutation, EmptySubscription, Schema};
 use axum::{Router, body::Bytes, response::Html, routing::get};
@@ -585,6 +586,7 @@ async fn create_site(cfg: Arc<ExtapiGlobalConfig>) -> Router {
             || create_wscan_router(Arc::clone(&cfg)),
         )
         .finish()
+        .merge(health::router(cfg))
 }
 
 // Starts the web server that receives GraphQL queries. The
@@ -927,7 +929,9 @@ mod tests {
         config.wscan = disabled();
         let site = create_site(Arc::new(config)).await;
 
-        assert_eq!(status_of(&site, "GET", "/").await, StatusCode::OK);
+        for path in ["/", "/healthz", "/readyz"] {
+            assert_eq!(status_of(&site, "GET", path).await, StatusCode::OK);
+        }
         assert_eq!(status_of(&site, "POST", "/faas").await, StatusCode::OK);
         assert_eq!(status_of(&site, "POST", "/bbm").await, StatusCode::OK);
         assert_eq!(

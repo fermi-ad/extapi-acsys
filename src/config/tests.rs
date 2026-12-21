@@ -60,6 +60,7 @@ fn global_config_populates_when_all_vals_present() {
         tlg,
         unr,
         wscan,
+        ..
     } = &*get_global_config().expect("config is valid");
 
     assert_eq!(enabled(alarms_db).host_addr, "test host");
@@ -229,14 +230,27 @@ fn with_disabled_devdb_and_unr() -> ExtapiGlobalConfig {
 #[test]
 fn required_upstreams_unset_or_blank_allows_everything_disabled() {
     let config = with_disabled_devdb_and_unr();
-    assert_eq!(config.check_required(None), Ok(()));
-    assert_eq!(config.check_required(Some(" , ")), Ok(()));
+    assert_eq!(config.check_required(None), Ok(vec![]));
+    assert_eq!(config.check_required(Some(" , ")), Ok(vec![]));
 }
 
 #[test]
 fn required_upstreams_pass_when_listed_upstreams_are_enabled() {
     let config = with_disabled_devdb_and_unr();
-    assert_eq!(config.check_required(Some("blm, clock")), Ok(()));
+    assert_eq!(
+        config.check_required(Some("blm, clock")),
+        Ok(vec!["blm", "clock"])
+    );
+}
+
+#[test]
+#[serial]
+fn dpm_is_selected_without_a_host_setting() {
+    let config = with_env(&["DPM_GRPC_HOST"], None, || {
+        with_env(&["REQUIRED_UPSTREAMS"], Some("dpm, dpm"), global_config)
+    });
+    let selected: Vec<_> = config.required_upstreams().collect();
+    assert!(matches!(selected.as_slice(), [("dpm", ProbeTarget::Dpm)]));
 }
 
 #[test]
