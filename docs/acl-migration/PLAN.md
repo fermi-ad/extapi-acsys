@@ -101,14 +101,14 @@ searching for the literal command name plus ` : `.
 - [x] Pass 1: classify every command from the index and the intro
       ([`COMMANDS.md`](COMMANDS.md)). Found that intrinsic functions, device-spec
       syntax and list specifiers hold much of the domain knowledge (see below).
-- [ ] Pass 2: read each PORT command's help text (from line 4635), record its
+- [x] Pass 2: read each PORT command's help text (from line 4635), record its
       options worth keeping/discarding and DB dependence in `COMMANDS.md`.
       Work in domain groups, not alphabetically.
-- [ ] Triage intrinsic function groups into GraphQL fields (see `COMMANDS.md`).
-- [ ] Decide DRF-vs-GraphQL-argument mapping for ACL device-spec qualifiers.
-- [ ] Categorize every command: **Port**, **Skip (language)**, **Skip
+- [x] Triage intrinsic function groups into GraphQL fields (see `COMMANDS.md`).
+- [x] Decide DRF-vs-GraphQL-argument mapping for ACL device-spec qualifiers.
+- [x] Categorize every command: **Port**, **Skip (language)**, **Skip
       (report/format)**, **Skip (I/O redirect)**, **Merge into existing**.
-- [ ] Group by domain (device read/set, node info, scaling, alarms, timing,
+- [x] Group by domain (device read/set, node info, scaling, alarms, timing,
       archiving, …) to spot shared types and shared gRPC needs.
 
 ### Phase 2 – Rank
@@ -294,3 +294,11 @@ Open questions are listed at the end of `COMMANDS.md`.
   metadata, `/acsys` for live data) instead of requiring clients to know which
   endpoint to query. API refactoring deferred until clients migrate from old
   interface, but new queries must follow GraphQL best practices.
+- 2026-12-21: **Pass 2 complete** for all remaining domain groups. Read help texts for:
+  - **Node/process control**: `ping`, `acnet_request`, `check`, `reboot`, `restart`, `clear`, `pid_loop`, `exec_seq_file`, `run_dabbel`
+  - **Database/metadata**: `node`, `node_list`, `oos_info`, `structure_info`, `phone_dir`, `user_info`, `console_info`, `switch_info`, `program_info`, `database_info`
+  - **Audit/history logs**: `audit_log`, `beam_permit_log`, `console_log`, `cpld_log`, `downtime_log`, `event_log`, `node_audit_log`, `program_log`, `state_log`
+  - **Clock/timeline/machine**: `clock_history_source`, `user_event`, `bpm_data`, `bpm_frame_data`, `bpm_tbt_trigger`, `lattice_data`
+  - **Data stores**: `sr_set`
+  
+  All PORT command help texts have been read and recorded in `COMMANDS.md`. Phase 1 is now complete. Ready to proceed to Phase 3 (pilot implementation) or Phase 4 (main loop) as appropriate.

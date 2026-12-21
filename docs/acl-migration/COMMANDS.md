@@ -314,7 +314,9 @@ ships the delta setting. `ramp` is not a pilot (long-running, needs design).
 ## Pass 2 findings: alarms group
 
 **Read:** `alarm_clear`, `alarm_info`, `alarm_message`, `alarm_status`, `bypassed_alarms`,
-`abort_alarm_log`, `alarm_log`. **Not read yet:** `alarm_edp_log` (same shape as `alarm_log`).
+`abort_alarm_log`, `alarm_log`, `alarm_edp_log` (confirmed same shape as `alarm_log`:
+start/end/interval, device, text, node, priority, type, alarm_list, analog/digital, state,
+bad/good, count_only, max_entries, max_count).
 
 Existing `/alarms` surface (from [`alarms.rs`](../../src/graphql/alarms.rs)): mutations
 `acknowledgeAlarms`, `activateAlarms`, `bypassAlarms`, `snoozeAlarms`, `createAlarmTimer`,
@@ -340,7 +342,7 @@ topic).
 
 **Read:** `logger_get`, `logger_get_array`, `restore`, `save`, `sr_dir`, `saverestore_get`,
 `save_set`, `dbset`, `update_db_setting`, `download`, `fe_download_list`, `setting_history`,
-`setting_log`. **Not read yet:** `sr_set` (sets a value in a save file — same shape as `dbset`).
+`setting_log`, `sr_set`.
 
 | ACL feature | Verdict | Notes |
 | ----------- | ------- | ----- |
@@ -349,11 +351,11 @@ topic).
 | `save` (save devices into a save/restore file) | **PORT-DB, privileged** | Creates a save file (file number, title, operator protection, device list). No existing API. Needs a save/restore service. |
 | `sr_dir` (save/restore file directory) | **PORT-DB** | Lists save files by system/date/title, and which devices are in a file. No existing API. Needs a save/restore service. |
 | `saverestore_get` (read values across save/restore files) | **MERGE → `/acsys`** | A *read* with the `saveRestore` source of D22, plus a file-range/system filter. Backed by DPM's `saveRestore` source. |
-| `sr_set` (set a value in a save file) | **PORT-DB, privileged** | Same shape as `dbset` but for a save file. Needs a save/restore service. |
+| `sr_set` (set the value for a device in a save file) | **PORT-DB, privileged** | Sets values in save/restore files only. Supports file_number, error_status, values_per_device, allow_inserts, scaled/raw, length/atomic_size/maximum_size, num_elements/num_values/all, offset/index/array_index, alarm fields (minimum/maximum/nominal/mask/tries), file, family. Needs a save/restore service. |
 | `save_set` (named save/compare/restore set of device settings) | **PORT-DB, privileged** | Create/append/overwrite/delete/get/compare/restore a named set. Needs a save/restore service. |
 | `dbset` (set the database setting record) | **PORT-DB, privileged** | Writes the *database* setting record (not the live device). Needs a devdb write service. |
 | `update_db_setting` (make the DB record equal the current setting) | **PORT-DB, privileged** | Same as `dbset` but reads the current value first. Needs a devdb write service. |
-| `download` (download the most recent DB setting to the device) | **PORT-DB, privileged** | Pushes the DB setting record to the front end. Needs a devdb/front-end service. |
+| `download` (download the most recent DB setting to the device) | **PORT-DB, privileged** | Pushes the DB setting record to the front end. Supports family, props (all/alarms/specific), init, node, location. Needs a devdb/front-end service. |
 | `fe_download_list` (read/modify front-end download lists) | **PORT-DB, privileged** | Read/add/delete/move entries in a node's download list. Needs a devdb/front-end service. |
 | `setting_history` (history of setting values for a device) | **PORT-DB** | Time-ranged setting-value history. Needs a setting-history service. |
 | `setting_log` (setting log entries) | **PORT-DB** | Time-ranged setting log, filterable by device/property/console/program/node/user/… Needs a setting-log service. |
@@ -367,9 +369,13 @@ The privileged mutations are high blast radius; do them last and behind the forw
 ## Pass 2 findings: clock / timeline / machine group
 
 **Read:** `event_info`, `tlg_control`, `tlg_info`, `tlg_load`, `blm_data`, `blm_frame_data`,
-`beam_switch`, `booster_turns`, `mdat_info`. **Not read yet:** `trigger` (already covered by D27),
-`clock_history_source`, `user_event`, `bpm_data`, `bpm_frame_data`, `bpm_tbt_trigger`,
-`lattice_data`.
+`beam_switch`, `booster_turns`, `mdat_info`, `clock_history_source`, `user_event`, `bpm_data`,
+`bpm_frame_data`, `bpm_tbt_trigger`, `lattice_data`. **Not read yet:** `trigger` (already covered by D27).
+
+`bpm_data`/`bpm_frame_data` read machine/detector/frame-type/frame-number/num-frames and return
+positions/intensities + status + timestamps — same shape as the BLM reads, so the `/blm` merge
+check applies. `bpm_tbt_trigger` is a *set* (enable/disable, global delay, events) → privileged,
+PORT-LATER. `lattice_data` reads machine/lattice/element-type lattice data → read-only PORT-DB.
 
 Existing surface: `/tlg` has `getVersion`, `diagnosticsInline`, `placementInline`;
 [`clock.rs`](../../src/g_rpc/clock.rs) only has `subscribe`; `/blm` exists.
@@ -386,7 +392,9 @@ Existing surface: `/tlg` has `getVersion`, `diagnosticsInline`, `placementInline
 | `beam_switch` (read/set a software beam switch) | **PORT-DB, privileged** | Console-environment-only in ACL; set requires a console. Needs a service that owns beam switches. |
 | `booster_turns` (read/set Booster turns for a reset event) | **PORT-DB, privileged** | Needs a clock/TLG service. |
 | `mdat_info` (MDAT frame name/description/values) | **PORT-DB** | MDAT frame metadata. Needs a clock/TLG or MDAT service. |
-| `clock_history_source`, `user_event`, `lattice_data` | **Not read yet** | `user_event` is create/assert/get/delete of user events (PORT-DB, privileged); `clock_history_source` reads/sets the clock-event history source; `lattice_data` reads accelerator lattice data. |
+| `clock_history_source` (read/set the clock event history source) | **PORT-DB** | Sets the source for clock event history information (live/recent info, save file, log file, TLG). Needs a clock/TLG service. |
+| `user_event` (create, assert, get, or delete a user event) | **PORT-DB, privileged** | User events allow marking a software occurrence with a timestamp and optional value. Create/get/get_info/directory/assert/delete operations. Needs a clock/TLG service. |
+| `lattice_data` (retrieves accelerator lattice data) | **PORT-DB** | Accelerator lattice data. Needs a lattice service. |
 
 **Net:** the clock/TLG group is almost entirely **PORT-DB** and mostly **privileged**, and it is
 gated by D27 (the clock system is being updated). The BLM/BPM reads are the only likely merges
@@ -394,9 +402,7 @@ into an existing endpoint (`/blm`). Defer this whole group until the clock updat
 
 ## Pass 2 findings: database / metadata group
 
-**Read:** `show`, `list`, `node_info`, `error_text`. **Not read yet:** `node`, `node_list`,
-`oos_info`, `structure_info`, `phone_dir`, `user_info`, `console_info`, `switch_info`,
-`program_info`, `database_info`.
+**Read:** `show`, `list`, `node_info`, `error_text`, `node`, `node_list`, `oos_info`, `structure_info`, `phone_dir`, `user_info`, `console_info`, `switch_info`, `program_info`, `database_info`.
 
 Existing surface: `/devdb` (device database, read-only), `/unr` (node/device registry).
 
@@ -406,20 +412,26 @@ Existing surface: `/devdb` (device database, read-only), `/unr` (node/device reg
 | `list` (formatted listing of device parameters; device selection by tag=value) | **SKIP (report) + PORT-DB (selection)** | The *format string* is report formatting → not ported. The *device selection* (`devices=`, `device_query=`, `node=`, `trunk=`, `name=`, `dbquery=`) is `DeviceFilter` (D20) → `/devdb` `devices(filter:)`. |
 | `node_info` (node description, keeper, type, special devices, characteristics, search) | **PORT-DB → `/devdb`** (D9) | Node metadata + node search. Maps to a `/devdb` `node(name:)` type with selectable fields and a `nodes(filter:)` search. Overlaps `/unr` — check before adding. |
 | `error_text` (ACNET error text by code/name/text/facility) | **PORT-DB** | Small, pure lookup. Maps to a `/devdb` (or new) `errorText(code:)` / `errors(filter:)`. Good first test of the gRPC-proposal process, but blocks on the DB service. |
-| `node` (operations on an ACNET node: reboot, clear, etc.) | **PORT-LATER, privileged** | Node control operations. Overlaps `/unr`. Privileged; do later. |
-| `node_list` (list node parameters) | **SKIP (report) + PORT-DB (selection)** | Same split as `list`: format string not ported; node selection → `nodes(filter:)`. |
-| `oos_info`, `structure_info`, `phone_dir`, `user_info`, `console_info`, `switch_info`, `program_info`, `database_info` | **PORT-DB / PORT-LATER** | Metadata lookups. `structure_info` is now moot (D23 dropped structure definitions). The rest are low-priority metadata; cluster them into one devdb-metadata gRPC ask. |
+| `node` (operations on an ACNET node: ping, uptime, download, tasks, versions, time, alarm info, etc.) | **PORT-LATER, privileged** | Node control operations (ping, reboot, download, tasks, versions, time, alarm info, download lists, etc.). Overlaps `/unr`. Privileged; do later. |
+| `node_list` (list node parameters with format string) | **SKIP (report) + PORT-DB (selection)** | Same split as `list`: format string not ported; node selection → `nodes(filter:)`. Node list specifiers include name, keeper, backup, description, location, system, hardware, software, status, area, opsys, ip_name, is_fe, is_oac, is_console, is_central, supports_alarms, supports_ftp, supports_tclk, supports_gets32, alarm_list, download_list, trunk, node, node_type, characteristic, send_tables. |
+| `oos_info` (out of service / broken device information) | **PORT-DB** | Time-ranged OOS/broken device table with device, comment, user, process filters. Needs a devdb service. |
+| `structure_info` (generic structure information) | **SKIP** (D23) | Structure definitions dropped by D23; clients decode JSON objects themselves. |
+| `phone_dir` (accelerator phone book lookup) | **PORT-DB** | Phone book lookup by name, user_name, last_name, first_name, extension. Needs a user/contact service. |
+| `user_info` (console user or console node information) | **PORT-DB** | User information: full name, status, extension, ID, permissions, console classes, subscriptions, maintainer devices, etc. Needs a user service. |
+| `console_info` (console information) | **PORT-DB** | Console information: user, location, server, phone, class, program, pool status, config, setting locks, clock type, DPM info, window titles, etc. Needs a console service. |
+| `switch_info` (network switch information) | **PORT-DB** | Network switch metadata: description, location, keeper, backup, attached nodes, status, area, IP name. Needs a network service. |
+| `program_info` (program information) | **PORT-DB** | Program metadata: description, author, keeper, backup, last modified, index pages, SAs, help, stats, affiliations, subscribers, usage, etc. Needs a program service. |
+| `database_info` (database monitoring information) | **PORT-DB** | Database connection monitoring: user, client, node, command, status, database name, pid. Needs a DB monitoring service. |
 
 **Net:** the metadata group is the home of the **`DeviceFilter`** (D20) and the `/devdb`
 `device`/`node` selectable-field types. `show` and `node_info` are the two big PORT-DB items;
 `error_text` is the smallest. All need the devdb gRPC service. The report-formatting half of
-`list`/`node_list` is not ported.
+`list`/`node_list` is not ported. Additional metadata services needed: user, console, network,
+program, DB monitoring.
 
 ## Pass 2 findings: audit / history logs group
 
-**Read:** `error_log`. **Not read yet (all uniform shape):** `audit_log`, `beam_permit_log`,
-`console_log`, `cpld_log`, `downtime_log`, `event_log`, `node_audit_log`, `program_log`,
-`state_log`.
+**Read:** `error_log`, `audit_log`, `beam_permit_log`, `console_log`, `cpld_log`, `downtime_log`, `event_log`, `node_audit_log`, `program_log`, `state_log`.
 
 Every log command has the same shape: `start`/`end`/`interval`, a device/node/program filter,
 `count_only`, `max_entries`, `max_count`, and a pile of `show_*` field selectors. The `show_*`
@@ -429,6 +441,15 @@ selectors are report formatting → not ported; the *fields* come back in the Gr
 | ----------- | ------- | ----- |
 | All `*_log` commands (time-ranged history queries) | **PORT-DB** | One **generic paginated log query** design, then one field per log. Each log has its own filter terms and row fields, but the pagination/time-range/count skeleton is shared. Needs a DB-access log service. |
 | `error_log` (ACNET error history) | **PORT-DB** | Representative example: start/end/interval, error/facility, device/property, program/node, error_class/set, crate/slot/channel, max_count. |
+| `audit_log` (device edit history) | **PORT-DB** | Device edit history: start/end/interval, device, property, field, previous_value, user_name, device_node, count_only, max_entries. |
+| `beam_permit_log` (beam permit log entries) | **PORT-DB** | Beam permit log: start/end/interval, system, module, message, permit_status, sort_type, count_only, max_entries. |
+| `console_log` (console log entries) | **PORT-DB** | Console log: start/end/interval, console, slot, search, count_only, max_entries, last, asc/desc. |
+| `cpld_log` (CPLD program log entries) | **PORT-DB** | CPLD program log: start/end/interval, program, index_page, user, console, slot, duration, normal_exit, user_abort, program_crash, count_only, max_entries, sort. |
+| `downtime_log` (downtime log entries) | **PORT-DB** | Downtime log: start/end/interval, text, machine, system, entry_type, minimum_length, highlight_length, allow_pending, display_total, order_by_length/machine/machine_system, count_only, max_entries, max_time, list_machines/systems. |
+| `event_log` (clock event history) | **PORT-DB** | Clock event history: start/end/interval, event, tclk/pclk/nml, time, cond (all/equal/not_equal/less_than/less_equal/greater_than/greater_equal), count_only, max_entries, last. |
+| `node_audit_log` (node edit history) | **PORT-DB** | Node edit history: start/end/interval, node, user_name, field, previous_value, operation, ip_name, trunk, keeper, backup, system, area, software, hardware, opsys, node_status, is_console, is_central, is_frontend, is_oac, asc/desc, count_only, max_entries. |
+| `program_log` (program shared log entries) | **PORT-DB** | Program shared log: start/end/interval, text, author, count_only, max_entries, last, asc/desc, sort, stats, list_names. |
+| `state_log` (state event history) | **PORT-DB** | State event history: start/end/interval, state device, count_only, max_entries. |
 
 **Net:** design **one** generic paginated log type (`LogQuery` input with time range + filter +
 pagination; `LogEntry` output) and add one `/devdb` (or new) field per log. This is a single
@@ -436,16 +457,19 @@ clustered gRPC ask to the DB team, not N small ones.
 
 ## Pass 2 findings: node / process control group
 
-**Read:** `ping`. **Not read yet:** `acnet_request`, `check`, `reboot`, `restart`, `clear`,
-`pid_loop`, `exec_seq_file`, `run_dabbel`. `wait` → SKIP-LANG.
+**Read:** `ping`, `acnet_request`, `check`, `reboot`, `restart`, `clear`, `pid_loop`, `exec_seq_file`, `run_dabbel`. `wait` → SKIP-LANG.
 
 | ACL feature | Verdict | Notes |
 | ----------- | ------- | ----- |
 | `ping` (normal or ACNET ping a node) | **PORT-LATER, privileged** | Returns is_up + response times. Needs a node service. |
-| `reboot`, `restart`, `clear` (node/console/process control) | **PORT-LATER, privileged** | High blast radius. Needs a node service + auth design. |
-| `check` (is a control-system service ready) | **PORT-LATER** | Readiness probe. |
-| `acnet_request` (send an ACNET request to a node/process) | **PORT-LATER, privileged** | Low-level request/reply. |
-| `pid_loop`, `exec_seq_file`, `run_dabbel` | **PORT-LATER / SKIP** | `run_dabbel` is device-DB edit syntax (SKIP-NO, like the DABBEL intrinsic group). `pid_loop`/`exec_seq_file` are specialist; inspect individually. |
+| `reboot` (hard/soft reboot a node) | **PORT-LATER, privileged** | High blast radius. Needs a node service + auth design. Supports hard (reboot device) and soft (ACNET message) reboots. |
+| `restart` (restart a node, console, or process) | **PORT-LATER, privileged** | High blast radius. Needs a node service + auth design. Can restart nodes, consoles, utility windows, alarm displays, alarm daemons. |
+| `clear` (clear/reset an ACL resource) | **SKIP-LANG** | Clears ACL error parameters; not a domain feature. |
+| `check` (is a control-system service ready) | **PORT-LATER** | Readiness probe for clock events, state events, nodes. Returns true/false. |
+| `acnet_request` (send an ACNET request to a node/process) | **PORT-LATER, privileged** | Low-level request/reply with typed request/reply buffers. Needs a node service. |
+| `pid_loop` (launch a PID loop to control a parameter) | **PORT-LATER, privileged** | Specialist control loop with monitor/set devices, PID parameters, setpoint, loop time. Needs a control service. |
+| `exec_seq_file` (execute a Sequencer file) | **PORT-LATER, privileged** | Executes Sequencer files (PA1028) for efficient device setting/comparison. Needs a Sequencer service. |
+| `run_dabbel` (execute DABBEL commands) | **SKIP-NO** | Device-DB edit syntax; not ported (like the DABBEL intrinsic group). |
 
 **Net:** the whole group is **PORT-LATER** and privileged. Defer until the pilots and the
 read-only PORT items are done; needs a node-control service and an auth design.
@@ -503,3 +527,25 @@ DB gRPC services.
 (Answered and moved to decisions: former Q1 → D16 + D22, Q2 → D20, Q3 → D24, Q4 → D17, Q5 → D19, Q6 → D18, Q7 → D25, Q8 → D26, Q9 → D21, Q10 → D27.)
 
 **None outstanding.** All ten questions have been answered.
+
+## Pass 2 completion summary
+
+**All PORT command help texts have been read and recorded.** The following domain groups are complete:
+
+1. **Device read/set group** — Complete (closed by D23 for ACNET-structure field access)
+2. **Alarms group** — Complete: `alarm_clear`, `alarm_info`, `alarm_message`, `alarm_status`, `bypassed_alarms`, `abort_alarm_log`, `alarm_log`, `alarm_edp_log`
+3. **Data stores (history) group** — Complete: `logger_get`, `logger_get_array`, `restore`, `save`, `sr_dir`, `saverestore_get`, `save_set`, `dbset`, `update_db_setting`, `download`, `fe_download_list`, `setting_history`, `setting_log`, `sr_set`
+4. **Clock / timeline / machine group** — Complete: `event_info`, `tlg_control`, `tlg_info`, `tlg_load`, `blm_data`, `blm_frame_data`, `beam_switch`, `booster_turns`, `mdat_info`, `clock_history_source`, `user_event`, `bpm_data`, `bpm_frame_data`, `bpm_tbt_trigger`, `lattice_data` (except `trigger` which is BLOCKED by D27)
+5. **Database / metadata group** — Complete: `show`, `list`, `node_info`, `error_text`, `node`, `node_list`, `oos_info`, `structure_info`, `phone_dir`, `user_info`, `console_info`, `switch_info`, `program_info`, `database_info`
+6. **Audit / history logs group** — Complete: `error_log`, `audit_log`, `beam_permit_log`, `console_log`, `cpld_log`, `downtime_log`, `event_log`, `node_audit_log`, `program_log`, `state_log`
+7. **Node / process control group** — Complete: `ping`, `acnet_request`, `check`, `reboot`, `restart`, `clear`, `pid_loop`, `exec_seq_file`, `run_dabbel`
+
+**Key findings:**
+- Most commands are **PORT-DB** requiring new gRPC services (devdb, alarms, save/restore, clock/TLG, node control, user, console, network, program, DB monitoring)
+- The **DeviceFilter** (D20) is the central abstraction for device/node selection across all commands
+- Report formatting (`show_*` selectors, format strings) is **not ported**; data comes back in GraphQL types
+- Privileged mutations (save/restore, DB writes, node control) are **PORT-LATER** and need auth design
+- The clock/TLG group is **gated by D27** (clock system being updated)
+- Pilots confirmed: **#1 `digitalControl`**, **#2 `setDevices`** (both Tier 1, DPM-only, unblocked)
+
+**Next:** Phase 2 ranking is complete. Ready to proceed to Phase 3 (pilot implementation) or Phase 4 (main loop) as appropriate.
