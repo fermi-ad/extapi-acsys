@@ -1,11 +1,11 @@
 //! UNR gRPC Module
 //!
 //! Contains the logic for making calls to the UNR gRPC service, covering both
-//! the Entity and Relationship APIs. Both clients share the same
-//! underlying [`tonic::transport::Channel`] via [`UnrConnectionAdapter`].
+//! the Entity and Relationship APIs. Both clients share the same underlying
+//! channel through `rust_grpc_lib`'s process-wide channel pool.
 
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::{Response, Status};
+use rust_grpc_lib::tonic::{Response, Status};
 
 use crate::{
     config::GrpcConfig,
@@ -34,11 +34,9 @@ use crate::{
 pub async fn create_entities(
     unr_config: &GrpcConfig, token: ForwardedToken, entities: Vec<Entity>,
 ) -> Result<Empty, Status> {
-    let mut client = EntityServiceClient::from_endpoint_with_provider(
-        &unr_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
+    let mut client =
+        EntityServiceClient::authenticated(&unr_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
 
     client
         .create(CreateEntityRequest { entities })
@@ -51,11 +49,9 @@ pub async fn create_entities(
 pub async fn read_entities(
     unr_config: &GrpcConfig, token: ForwardedToken, ids: Vec<String>,
 ) -> Result<ReadEntityResponse, Status> {
-    let mut client = EntityServiceClient::from_endpoint_with_provider(
-        &unr_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
+    let mut client =
+        EntityServiceClient::authenticated(&unr_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
 
     client
         .read(ReadEntityRequest { ids })
@@ -67,11 +63,9 @@ pub async fn read_entities(
 pub async fn update_entities(
     unr_config: &GrpcConfig, token: ForwardedToken, entities: Vec<Entity>,
 ) -> Result<Empty, Status> {
-    let mut client = EntityServiceClient::from_endpoint_with_provider(
-        &unr_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
+    let mut client =
+        EntityServiceClient::authenticated(&unr_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
 
     client
         .update(UpdateEntityRequest { entities })
@@ -83,11 +77,9 @@ pub async fn update_entities(
 pub async fn delete_entities(
     unr_config: &GrpcConfig, token: ForwardedToken, ids: Vec<String>,
 ) -> Result<Empty, Status> {
-    let mut client = EntityServiceClient::from_endpoint_with_provider(
-        &unr_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
+    let mut client =
+        EntityServiceClient::authenticated(&unr_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
 
     client
         .delete(DeleteEntityRequest { ids })
@@ -100,11 +92,9 @@ pub async fn create_relationships(
     unr_config: &GrpcConfig, token: ForwardedToken,
     relationships: Vec<Relationship>,
 ) -> Result<Empty, Status> {
-    let mut client = RelationshipServiceClient::from_endpoint_with_provider(
-        &unr_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
+    let mut client =
+        RelationshipServiceClient::authenticated(&unr_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
 
     client
         .create(CreateRelationshipRequest { relationships })
@@ -116,11 +106,9 @@ pub async fn create_relationships(
 pub async fn read_relationships(
     unr_config: &GrpcConfig, token: ForwardedToken, ids: Vec<String>,
 ) -> Result<ReadRelationshipResponse, Status> {
-    let mut client = RelationshipServiceClient::from_endpoint_with_provider(
-        &unr_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
+    let mut client =
+        RelationshipServiceClient::authenticated(&unr_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
 
     client
         .read(ReadRelationshipRequest { ids })
@@ -133,11 +121,9 @@ pub async fn delete_relationships(
     unr_config: &GrpcConfig, token: ForwardedToken,
     relationships: Vec<Relationship>,
 ) -> Result<Empty, Status> {
-    let mut client = RelationshipServiceClient::from_endpoint_with_provider(
-        &unr_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
+    let mut client =
+        RelationshipServiceClient::authenticated(&unr_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "UNR Service"))?;
 
     client
         .delete(DeleteRelationshipRequest { relationships })

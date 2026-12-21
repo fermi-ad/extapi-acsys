@@ -6,16 +6,13 @@ use super::proto::services::devdb::{
     plot_config_result,
 };
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::Response;
+use rust_grpc_lib::tonic::{Response, Status};
 
 pub async fn get_device_info(
     devdb_config: &GrpcConfig, token: ForwardedToken, device: &[String],
-) -> Result<DeviceInfoReply, tonic::Status> {
-    let mut client = DevDbClient::from_endpoint_with_provider(
-        &devdb_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "DevDB"))?;
+) -> Result<DeviceInfoReply, Status> {
+    let mut client = DevDbClient::authenticated(&devdb_config.host_addr, token)
+        .map_err(|err| handle_rpc_error(err, "DevDB"))?;
 
     let req = DeviceList {
         device: device.to_vec(),
@@ -27,12 +24,9 @@ pub async fn get_device_info(
 pub async fn save_plot_config(
     devdb_config: &GrpcConfig, token: ForwardedToken, id: Option<usize>,
     name: String, config: String,
-) -> Result<usize, tonic::Status> {
-    let mut client = DevDbClient::from_endpoint_with_provider(
-        &devdb_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "DevDB"))?;
+) -> Result<usize, Status> {
+    let mut client = DevDbClient::authenticated(&devdb_config.host_addr, token)
+        .map_err(|err| handle_rpc_error(err, "DevDB"))?;
 
     // Build the request message. If the id is None, use an
     // illegal value. The gRPC uses this value to decide to
@@ -56,18 +50,15 @@ pub async fn save_plot_config(
     {
         Ok(id as usize)
     } else {
-        Err(tonic::Status::unavailable("unexpected response"))
+        Err(Status::unavailable("unexpected response"))
     }
 }
 
 pub async fn get_plot_config(
     devdb_config: &GrpcConfig, token: ForwardedToken, id: Option<u32>,
-) -> Result<PlotConfigResult, tonic::Status> {
-    let mut client = DevDbClient::from_endpoint_with_provider(
-        &devdb_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "DevDB"))?;
+) -> Result<PlotConfigResult, Status> {
+    let mut client = DevDbClient::authenticated(&devdb_config.host_addr, token)
+        .map_err(|err| handle_rpc_error(err, "DevDB"))?;
 
     let req = PlotSelector { id };
 
@@ -79,12 +70,9 @@ pub async fn get_plot_config(
 
 pub async fn delete_plot_config(
     devdb_config: &GrpcConfig, token: ForwardedToken, id: i32,
-) -> Result<PlotConfigResult, tonic::Status> {
-    let mut client = DevDbClient::from_endpoint_with_provider(
-        &devdb_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "DevDB"))?;
+) -> Result<PlotConfigResult, Status> {
+    let mut client = DevDbClient::authenticated(&devdb_config.host_addr, token)
+        .map_err(|err| handle_rpc_error(err, "DevDB"))?;
 
     let req = PlotSelector {
         id: Some(id.cast_unsigned()),

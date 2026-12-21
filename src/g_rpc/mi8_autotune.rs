@@ -1,10 +1,7 @@
 //! Authenticated client adapter for the MI8 Autotune gRPC service.
 
-use rust_grpc_lib::auth::{ClientJwtInterceptor, ForwardedToken};
-use tonic::{
-    Response, Status, Streaming, service::interceptor::InterceptedService,
-    transport::Channel,
-};
+use rust_grpc_lib::auth::{AuthenticatedClient, ForwardedToken};
+use rust_grpc_lib::tonic::{Response, Status, Streaming};
 
 use crate::{
     config::GrpcConfig,
@@ -25,13 +22,9 @@ use crate::{
 
 fn client(
     config: &GrpcConfig, token: ForwardedToken,
-) -> Result<
-    AutotuneServiceClient<
-        InterceptedService<Channel, ClientJwtInterceptor<ForwardedToken>>,
-    >,
-    Status,
-> {
-    AutotuneServiceClient::from_endpoint_with_provider(&config.host_addr, token)
+) -> Result<AutotuneServiceClient<AuthenticatedClient<ForwardedToken>>, Status>
+{
+    AutotuneServiceClient::authenticated(&config.host_addr, token)
         .map_err(|error| handle_rpc_error(error, "MI8 Autotune Service"))
 }
 

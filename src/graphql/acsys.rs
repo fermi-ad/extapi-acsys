@@ -6,13 +6,13 @@ use chrono::{TimeZone, Utc};
 use futures::future::{self, Either};
 use futures_util::{Stream, StreamExt, stream};
 use rust_grpc_lib::auth::ForwardedToken;
+use rust_grpc_lib::tonic::Status;
 use serde::{
     Deserialize, Deserializer,
     de::{self, Visitor},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_util::io::StreamReader;
-use tonic::Status;
 use tracing::{error, info, instrument, warn};
 
 use crate::{

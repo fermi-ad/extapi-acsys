@@ -16,13 +16,13 @@ use crate::{
     },
 };
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::{Response, Status};
+use rust_grpc_lib::tonic::{Response, Status};
 
 /// Requests all [`AlarmGroupMetadata`] from the database.
 pub async fn read_metadata(
     alarms_db_config: &GrpcConfig, token: ForwardedToken,
 ) -> Result<AlarmGroupMetadata, Status> {
-    let mut client = AlarmGroupServiceClient::from_endpoint_with_provider(
+    let mut client = AlarmGroupServiceClient::authenticated(
         &alarms_db_config.host_addr,
         token,
     )
@@ -37,7 +37,7 @@ pub async fn read_metadata(
 pub async fn read_groups(
     alarms_db_config: &GrpcConfig, token: ForwardedToken, groups: Vec<String>,
 ) -> Result<AlarmGroups, Status> {
-    let mut client = AlarmGroupServiceClient::from_endpoint_with_provider(
+    let mut client = AlarmGroupServiceClient::authenticated(
         &alarms_db_config.host_addr,
         token,
     )

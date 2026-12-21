@@ -5,7 +5,7 @@ use async_graphql::{
 };
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::Status;
+use rust_grpc_lib::tonic::Status;
 
 use crate::{
     config::{ExtapiGlobalConfig, GrpcConfig},

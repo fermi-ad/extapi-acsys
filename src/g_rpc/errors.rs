@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 
-use tonic::Status;
+use rust_grpc_lib::tonic::Status;
 use tracing::error;
 use uuid::Uuid;
 

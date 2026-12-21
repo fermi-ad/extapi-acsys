@@ -5,8 +5,11 @@ use super::proto::{
         daq_client::DaqClient,
     },
 };
+use rust_grpc_lib::tonic::{
+    self,
+    transport::{Channel, Endpoint, Error},
+};
 use tokio::time::{Duration, timeout};
-use tonic::transport::{Channel, Endpoint, Error};
 use tracing::{error, info, instrument, warn};
 
 pub struct Connection(DaqClient<Channel>);

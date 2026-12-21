@@ -19,6 +19,15 @@ fn read_var(name: &str) -> Option<String> {
         .filter(|v| !v.trim().is_empty())
 }
 
+const HTTPS_UNSUPPORTED: &str =
+    "https:// is not supported (gRPC TLS is disabled); use http://";
+
+/// Whether `url` uses the `https` scheme, which this build cannot serve.
+fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
 /// Builds the global config from the environment.
 ///
 /// An upstream whose environment variable(s) are missing or blank is recorded
@@ -40,7 +49,8 @@ pub enum ConfigError {
         unknown: Vec<String>,
         known: Vec<&'static str>,
     },
-    /// Required upstreams whose environment variables are missing or blank.
+    /// Required upstreams whose environment variables are missing, blank or
+    /// invalid.
     MissingRequiredUpstreams(Vec<Disabled>),
 }
 
@@ -57,12 +67,17 @@ impl fmt::Display for ConfigError {
             Self::MissingRequiredUpstreams(missing) => {
                 let details: Vec<_> = missing
                     .iter()
-                    .map(|d| {
-                        format!(
+                    .map(|d| match d.invalid {
+                        Some(reason) => format!(
+                            "{} ({}: {reason})",
+                            d.feature,
+                            d.missing_vars.join(", ")
+                        ),
+                        None => format!(
                             "{} (set {})",
                             d.feature,
                             d.missing_vars.join(", ")
-                        )
+                        ),
                     })
                     .collect();
                 write!(
@@ -229,11 +244,16 @@ pub struct GrpcConfig {
 }
 impl GrpcConfig {
     /// Reads the host from `host_addr_var`. A missing or blank var disables the
-    /// feature instead of failing startup.
+    /// feature instead of failing startup, as does an `https://` address,
+    /// because gRPC TLS is not available and the connection would otherwise be
+    /// made in cleartext.
     fn optional(
         feature: &'static str, host_addr_var: &'static str,
     ) -> Upstream<Self> {
         match read_var(host_addr_var) {
+            Some(host_addr) if is_https(&host_addr) => {
+                Upstream::invalid(feature, host_addr_var, HTTPS_UNSUPPORTED)
+            }
             Some(host_addr) => Upstream::Enabled(GrpcConfig { host_addr }),
             None => Upstream::disabled(feature, [host_addr_var]),
         }

@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Timelike, Utc};
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::{Response, Status};
+use rust_grpc_lib::tonic::{Response, Status};
 
 use crate::{
     config::GrpcConfig,
@@ -26,11 +26,9 @@ pub async fn acknowledge_alarms(
     alarms_svc_config: &GrpcConfig, token: ForwardedToken,
     devices: Vec<String>, updated_by: String,
 ) -> Result<Empty, Status> {
-    let mut client = AlarmCommandsClient::from_endpoint_with_provider(
-        &alarms_svc_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
+    let mut client =
+        AlarmCommandsClient::authenticated(&alarms_svc_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
 
     let request = AcknowledgeRequest {
         devices,
@@ -44,11 +42,9 @@ pub async fn activate_alarms(
     alarms_svc_config: &GrpcConfig, token: ForwardedToken,
     devices: Vec<String>, updated_by: String,
 ) -> Result<Empty, Status> {
-    let mut client = AlarmCommandsClient::from_endpoint_with_provider(
-        &alarms_svc_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
+    let mut client =
+        AlarmCommandsClient::authenticated(&alarms_svc_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
 
     let request = ActivateRequest {
         devices,
@@ -62,11 +58,9 @@ pub async fn bypass_alarms(
     alarms_svc_config: &GrpcConfig, token: ForwardedToken,
     devices: Vec<String>, updated_by: String,
 ) -> Result<Empty, Status> {
-    let mut client = AlarmCommandsClient::from_endpoint_with_provider(
-        &alarms_svc_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
+    let mut client =
+        AlarmCommandsClient::authenticated(&alarms_svc_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
 
     let request = BypassRequest {
         devices,
@@ -79,11 +73,9 @@ pub async fn bypass_alarms(
 pub async fn get_snapshot(
     alarms_svc_config: &GrpcConfig, token: ForwardedToken,
 ) -> Result<Vec<alarm::Status>, Status> {
-    let mut client = AlarmCommandsClient::from_endpoint_with_provider(
-        &alarms_svc_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
+    let mut client =
+        AlarmCommandsClient::authenticated(&alarms_svc_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
 
     client
         .get_snapshot(Empty {})
@@ -96,11 +88,9 @@ pub async fn snooze_alarms(
     alarms_svc_config: &GrpcConfig, token: ForwardedToken,
     devices: Vec<String>, updated_by: String, wake: DateTime<Utc>,
 ) -> Result<Empty, Status> {
-    let mut client = AlarmCommandsClient::from_endpoint_with_provider(
-        &alarms_svc_config.host_addr,
-        token,
-    )
-    .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
+    let mut client =
+        AlarmCommandsClient::authenticated(&alarms_svc_config.host_addr, token)
+            .map_err(|err| handle_rpc_error(err, "gRPC Alarms"))?;
 
     let request = SnoozeRequest {
         devices,

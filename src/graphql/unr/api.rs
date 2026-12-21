@@ -10,7 +10,7 @@ use crate::{
 };
 use async_graphql::async_trait::async_trait;
 use rust_grpc_lib::auth::ForwardedToken;
-use tonic::Status;
+use rust_grpc_lib::tonic::Status;
 
 /// Injectable UNR API surface used by the GraphQL layer.
 ///

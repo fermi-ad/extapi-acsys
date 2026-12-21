@@ -1,11 +1,9 @@
 use rust_grpc_lib::auth::{
-    ClientJwtInterceptor, FileTokenProvider, ForwardedToken, TokenError,
+    AuthenticatedClient, FileTokenProvider, ForwardedToken, TokenError,
     TokenProvider,
 };
 
-use tonic::{
-    Code, Status, service::interceptor::InterceptedService, transport::Channel,
-};
+use rust_grpc_lib::tonic::{Code, Status};
 
 use crate::{
     config::{GrpcConfig, Upstream},
@@ -21,9 +19,7 @@ use super::{
 };
 use async_graphql::ID;
 
-type PageClient = ParameterPageServiceClient<
-    InterceptedService<Channel, ClientJwtInterceptor<PageToken>>,
->;
+type PageClient = ParameterPageServiceClient<AuthenticatedClient<PageToken>>;
 
 #[derive(Clone)]
 enum PageToken {
@@ -68,10 +64,8 @@ impl GrpcParameterPageStore {
                 .ok_or(StoreError::Unauthenticated)?;
             PageToken::Gateway(token)
         };
-        ParameterPageServiceClient::from_endpoint_with_provider(
-            endpoint, provider,
-        )
-        .map_err(|error| StoreError::Backend(error.to_string()))
+        ParameterPageServiceClient::authenticated(endpoint, provider)
+            .map_err(|error| StoreError::Backend(error.to_string()))
     }
 }
 

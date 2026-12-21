@@ -18,10 +18,10 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use rust_grpc_lib::tonic::{Code, Status};
 use serde_json::Value;
 use std::sync::{Arc, LazyLock};
 use std::{collections::HashMap, sync::Mutex};
-use tonic::{Code, Status};
 use tower::Service;
 
 #[derive(Default)]
