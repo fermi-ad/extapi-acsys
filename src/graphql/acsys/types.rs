@@ -1,9 +1,9 @@
-use super::global;
+use super::{api::DpmApi, global};
 use async_graphql::*;
 use chrono::{DateTime, Duration, Utc};
 use std::sync::Arc;
 
-use crate::g_rpc::{dpm, proto::common::device};
+use crate::g_rpc::proto::common::device;
 
 // ---------------------------------------------------------------------------
 // Batch device-setting types (ACL migration pilots: `setDevices`,
@@ -133,12 +133,12 @@ pub fn pair_results<T>(
 /// `tonic::Status` message is preserved), which is distinct from the
 /// length-mismatch error returned when DPM replies with a different number of
 /// statuses than were sent.
-pub async fn apply_settings<T>(
-    conn: &dpm::Connection, token: Option<String>,
-    pairs: Vec<(String, device::Value)>, drfs: Vec<String>,
-    make: impl Fn(String, global::StatusReply) -> T,
+pub async fn apply_settings<A: DpmApi, T>(
+    api: &A, token: Option<String>, pairs: Vec<(String, device::Value)>,
+    drfs: Vec<String>, make: impl Fn(String, global::StatusReply) -> T,
 ) -> Result<Vec<T>, Error> {
-    let statuses = dpm::set_devices(conn, token, pairs)
+    let statuses = api
+        .set_devices(token, pairs)
         .await
         .map_err(|e| Error::new(format!("DPM set failed: {e}")))?;
 

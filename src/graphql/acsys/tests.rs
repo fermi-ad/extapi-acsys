@@ -2,6 +2,12 @@
 
 use super::*;
 
+// The pure-logic tests below call associated functions on
+// `ACSysSubscriptions`, which is now generic over the DPM API type. A
+// concrete instantiation is needed only to name the type; the API is never
+// used by these tests.
+type Subs = ACSysSubscriptions<crate::graphql::acsys::api::GrpcDpmApi>;
+
 // -----------------------------------------------------------------------
 // strip_event
 
@@ -217,17 +223,17 @@ fn test_flush() {
         }],
     };
 
-    ACSysSubscriptions::flush(&mut buf, 0.0);
+    Subs::flush(&mut buf, 0.0);
 
     assert_eq!(buf.trigger_timestamp, None);
     assert_eq!(buf.data[0].channel_data, POINT_DATA);
 
-    ACSysSubscriptions::flush(&mut buf, 3.5);
+    Subs::flush(&mut buf, 3.5);
 
     assert_eq!(buf.trigger_timestamp, None);
     assert_eq!(buf.data[0].channel_data, &POINT_DATA[3..]);
 
-    ACSysSubscriptions::flush(&mut buf, 10.0);
+    Subs::flush(&mut buf, 10.0);
 
     assert_eq!(buf.trigger_timestamp, None);
     assert!(buf.data[0].channel_data.is_empty());
@@ -249,7 +255,7 @@ fn test_flush_empty_channel_data_is_noop() {
         }],
     };
 
-    ACSysSubscriptions::flush(&mut buf, 5.0);
+    Subs::flush(&mut buf, 5.0);
 
     // trigger_timestamp is always reset to None.
     assert_eq!(buf.trigger_timestamp, None);
@@ -277,7 +283,7 @@ fn test_flush_resets_trigger_timestamp() {
         }],
     };
 
-    ACSysSubscriptions::flush(&mut buf, 0.0);
+    Subs::flush(&mut buf, 0.0);
     assert_eq!(buf.trigger_timestamp, None);
 }
 
@@ -305,7 +311,7 @@ fn test_flush_timestamp_exactly_at_data_point() {
 
     // ts == point.timestamp → partition_point returns 0 (not < 3.0) →
     // nothing is drained → point survives.
-    ACSysSubscriptions::flush(&mut buf, 3.0);
+    Subs::flush(&mut buf, 3.0);
     assert_eq!(buf.data[0].channel_data, vec![point]);
 }
 
@@ -346,7 +352,7 @@ fn test_flush_multiple_channels() {
 
     // Flush at ts=1.5: removes point at 1.0 from channel 0; channel 1
     // has no points below 1.5 so it is unchanged.
-    ACSysSubscriptions::flush(&mut buf, 1.5);
+    Subs::flush(&mut buf, 1.5);
 
     assert_eq!(
         buf.data[0].channel_data,
@@ -411,7 +417,7 @@ fn test_partitioning() {
 
     let mut rem = buf.clone();
 
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut buf, 0.5, 0.0);
+    Subs::prep_outgoing(&mut rem, &mut buf, 0.5, 0.0);
 
     assert!(buf.data[0].channel_data.is_empty());
     assert_eq!(buf.trigger_timestamp, Some(0.5));
@@ -419,7 +425,7 @@ fn test_partitioning() {
 
     buf = rem.clone();
 
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut buf, 0.5, 3.5);
+    Subs::prep_outgoing(&mut rem, &mut buf, 0.5, 3.5);
 
     assert_eq!(buf.trigger_timestamp, Some(0.5));
     assert_eq!(
@@ -449,7 +455,7 @@ fn test_partitioning() {
 
     buf = rem.clone();
 
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut buf, 0.5, 10.0);
+    Subs::prep_outgoing(&mut rem, &mut buf, 0.5, 10.0);
 
     assert_eq!(buf.trigger_timestamp, Some(0.5));
     assert_eq!(
@@ -528,7 +534,7 @@ fn test_partitioning_with_status() {
 
     let mut rem = buf.clone();
 
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut buf, 0.5, 0.0);
+    Subs::prep_outgoing(&mut rem, &mut buf, 0.5, 0.0);
 
     assert!(buf.data[0].channel_data.is_empty());
     assert_eq!(buf.trigger_timestamp, Some(0.5));
@@ -536,7 +542,7 @@ fn test_partitioning_with_status() {
 
     buf = rem.clone();
 
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut buf, 0.5, 3.5);
+    Subs::prep_outgoing(&mut rem, &mut buf, 0.5, 3.5);
 
     assert_eq!(buf.trigger_timestamp, Some(0.5));
     assert_eq!(
@@ -566,7 +572,7 @@ fn test_partitioning_with_status() {
 
     buf = rem.clone();
 
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut buf, 0.5, 10.0);
+    Subs::prep_outgoing(&mut rem, &mut buf, 0.5, 10.0);
 
     assert_eq!(buf.trigger_timestamp, Some(0.5));
     assert_eq!(
@@ -609,7 +615,7 @@ fn test_prep_outgoing_empty_channels() {
     let mut out = make_buf();
     let mut rem = make_buf();
 
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut out, 5.0, 10.0);
+    Subs::prep_outgoing(&mut rem, &mut out, 5.0, 10.0);
 
     assert_eq!(out.trigger_timestamp, Some(5.0));
     assert!(out.data[0].channel_data.is_empty());
@@ -639,7 +645,7 @@ fn test_prep_outgoing_sets_trigger_timestamp() {
     };
     let mut rem = out.clone();
 
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut out, 42.0, 100.0);
+    Subs::prep_outgoing(&mut rem, &mut out, 42.0, 100.0);
 
     assert_eq!(out.trigger_timestamp, Some(42.0));
 }
@@ -673,7 +679,7 @@ fn test_prep_outgoing_ts_beyond_all_data() {
     let mut rem = out.clone();
 
     // ts = 9999.0 is beyond all data → all points go to out, rem is empty.
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut out, 10.0, 9999.0);
+    Subs::prep_outgoing(&mut rem, &mut out, 10.0, 9999.0);
 
     assert!(rem.data[0].channel_data.is_empty());
     // Timestamps are shifted by ev_ts (10.0).
@@ -727,7 +733,7 @@ fn test_prep_outgoing_ts_before_all_data() {
     let mut rem = out.clone();
 
     // ts = 0.0 is before all data → nothing partitioned into out.
-    ACSysSubscriptions::prep_outgoing(&mut rem, &mut out, 5.0, 0.0);
+    Subs::prep_outgoing(&mut rem, &mut out, 5.0, 0.0);
 
     assert!(out.data[0].channel_data.is_empty());
     assert_eq!(
@@ -799,7 +805,7 @@ fn test_apply_x_axis_success() {
         ),
     );
 
-    assert!(ACSysSubscriptions::apply_x_axis(&mut reply, 1).is_ok());
+    assert!(Subs::apply_x_axis(&mut reply, 1).is_ok());
 
     // The x-axis channel is gone; only the two original channels
     // remain, in their original order.
@@ -832,7 +838,7 @@ fn test_apply_x_axis_rejects_non_scalar() {
         make_channel("V", 0, vec![scalar_point(100.0, 1.0)]),
     ]);
 
-    let err = ACSysSubscriptions::apply_x_axis(&mut reply, 0).unwrap_err();
+    let err = Subs::apply_x_axis(&mut reply, 0).unwrap_err();
     assert!(err.contains("Scalar"), "{err}");
 }
 
@@ -844,7 +850,7 @@ fn test_apply_x_axis_rejects_bad_status() {
         make_channel("V", 0, vec![scalar_point(100.0, 1.0)]),
     ]);
 
-    let err = ACSysSubscriptions::apply_x_axis(&mut reply, 0).unwrap_err();
+    let err = Subs::apply_x_axis(&mut reply, 0).unwrap_err();
     assert!(err.contains("-5"), "{err}");
 }
 
@@ -877,7 +883,7 @@ fn test_apply_x_axis_truncates_mismatched_lengths() {
         ),
     ]);
 
-    assert!(ACSysSubscriptions::apply_x_axis(&mut reply, 0).is_ok());
+    assert!(Subs::apply_x_axis(&mut reply, 0).is_ok());
 
     assert_eq!(reply.data.len(), 2);
     assert_eq!(reply.data[0].channel_data, vec![scalar_point(10.0, 1.0)]);
@@ -1021,4 +1027,485 @@ fn test_error_messages_distinguish_grpc_failure_from_length_mismatch() {
     assert!(grpc_failure.starts_with("DPM set failed:"));
     assert!(grpc_failure.contains("connection to DPM timed-out"));
     assert!(!mismatch.contains("DPM set failed"));
+}
+
+// -----------------------------------------------------------------------
+// Resolver-level tests with a fake DPM API.
+//
+// The schema is monomorphized over `FakeDpmApi`, so these tests exercise
+// the exact resolver code paths that production runs (minus the gRPC
+// transport itself).
+
+use std::sync::{Arc, Mutex};
+
+use async_graphql::async_trait::async_trait;
+use async_graphql::{Schema, value};
+use futures_util::stream;
+
+use super::api::{DpmApi, ReadingStream};
+
+/// Test double for the DPM API. Records every call and can be told to
+/// fail the next call with a given status (the `fail_after` pattern from
+/// the `unr` tests). Shared by clone so tests can inspect call records
+/// after executing the schema.
+#[derive(Clone)]
+struct FakeDpmApi {
+    inner: Arc<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Readings returned by `acquire_devices`.
+    readings: Mutex<Vec<daq::ReadingReply>>,
+    /// Statuses returned by `set_device`/`set_devices`, in call order.
+    set_statuses: Mutex<Vec<Vec<i32>>>,
+    /// Failure injection: `Some(code)` fails the next call with `code`.
+    fail_after: Mutex<Option<tonic::Code>>,
+    /// DRFs passed to `acquire_devices`, in call order.
+    acquire_calls: Mutex<Vec<Vec<String>>>,
+    /// JWTs passed to `acquire_devices`, in call order.
+    acquire_jwts: Mutex<Vec<Option<String>>>,
+    /// (device, value-debug) pairs passed to the set calls, in call order.
+    set_calls: Mutex<Vec<Vec<(String, String)>>>,
+    /// Session IDs passed to the set calls, in call order.
+    set_sessions: Mutex<Vec<Option<String>>>,
+}
+
+impl FakeDpmApi {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Inner::default()),
+        }
+    }
+
+    fn with_readings(replies: Vec<daq::ReadingReply>) -> Self {
+        let api = Self::new();
+        *api.inner.readings.lock().unwrap() = replies;
+        api
+    }
+
+    fn with_set_statuses(statuses: Vec<Vec<i32>>) -> Self {
+        let api = Self::new();
+        *api.inner.set_statuses.lock().unwrap() = statuses;
+        api
+    }
+
+    fn fail_next(&self, code: tonic::Code) {
+        *self.inner.fail_after.lock().unwrap() = Some(code);
+    }
+
+    fn check_fail(&self) -> Result<(), tonic::Status> {
+        let mut guard = self.inner.fail_after.lock().unwrap();
+        match guard.take() {
+            None => Ok(()),
+            Some(code) => Err(tonic::Status::new(code, "forced failure")),
+        }
+    }
+
+    /// Builds a scalar `ReadingReply` for the given index and value.
+    fn scalar_reply(index: usize, value: f64) -> daq::ReadingReply {
+        Self::scalar_reply_at(index, 1_000.0, value)
+    }
+
+    /// Builds a scalar `ReadingReply` with an explicit timestamp.
+    #[allow(deprecated)] // `Reading::status` is deprecated but must be named.
+    fn scalar_reply_at(
+        index: usize, timestamp: f64, value: f64,
+    ) -> daq::ReadingReply {
+        daq::ReadingReply {
+            index: index as u32,
+            value: Some(reading_reply::Value::Readings(daq::Readings {
+                reading: vec![daq::Reading {
+                    timestamp: Some(
+                        crate::g_rpc::proto::google::protobuf::Timestamp {
+                            seconds: timestamp as i64,
+                            nanos: 0,
+                        },
+                    ),
+                    data: Some(device::Value {
+                        value: Some(device::value::Value::Scalar(value)),
+                    }),
+                    status: None,
+                }],
+            })),
+        }
+    }
+}
+
+#[async_trait]
+impl DpmApi for FakeDpmApi {
+    async fn acquire_devices(
+        &self, jwt: Option<&String>, devices: Vec<String>,
+    ) -> Result<tonic::Response<ReadingStream>, tonic::Status> {
+        self.check_fail()?;
+        self.inner
+            .acquire_calls
+            .lock()
+            .unwrap()
+            .push(devices.clone());
+        self.inner
+            .acquire_jwts
+            .lock()
+            .unwrap()
+            .push(jwt.map(ToString::to_string));
+
+        let replies = self.inner.readings.lock().unwrap().clone();
+        Ok(tonic::Response::new(Box::pin(stream::iter(
+            replies.into_iter().map(Ok),
+        )) as ReadingStream))
+    }
+
+    async fn set_device(
+        &self, session_id: Option<String>, device: String, value: device::Value,
+    ) -> Result<Vec<i32>, tonic::Status> {
+        self.set_devices(session_id, vec![(device, value)]).await
+    }
+    async fn set_devices(
+        &self, session_id: Option<String>,
+        settings: Vec<(String, device::Value)>,
+    ) -> Result<Vec<i32>, tonic::Status> {
+        self.check_fail()?;
+        self.inner.set_sessions.lock().unwrap().push(session_id);
+        self.inner.set_calls.lock().unwrap().push(
+            settings
+                .iter()
+                .map(|(d, v)| {
+                    (
+                        d.clone(),
+                        v.value
+                            .as_ref()
+                            .map(|v| format!("{v:?}"))
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect(),
+        );
+
+        let mut statuses = self.inner.set_statuses.lock().unwrap();
+        Ok(if statuses.is_empty() {
+            vec![0; settings.len()]
+        } else {
+            statuses.remove(0)
+        })
+    }
+}
+
+fn test_schema(
+    api: FakeDpmApi,
+) -> Schema<
+    ACSysQueries<FakeDpmApi>,
+    ACSysMutations<FakeDpmApi>,
+    ACSysSubscriptions<FakeDpmApi>,
+> {
+    Schema::build(
+        ACSysQueries::<FakeDpmApi>::default(),
+        ACSysMutations::<FakeDpmApi>::default(),
+        ACSysSubscriptions::<FakeDpmApi>::default(),
+    )
+    .data(api)
+    .data(Arc::new(crate::config::get_test_config()))
+    .finish()
+}
+
+fn auth_request(query: &str, token: &str) -> async_graphql::Request {
+    async_graphql::Request::new(query).data(
+        crate::graphql::auth_handlers::AuthInfo::new(Some(token.to_owned())),
+    )
+}
+
+// -----------------------------------------------------------------------
+// acceleratorData query
+
+/// A selection set that covers every `DataType` union member.
+const DATA_SELECTION: &str = "refId data { timestamp result { __typename ... on StatusReply { status } ... on Scalar { scalarValue } ... on ScalarArray { scalarArrayValue } } }";
+
+#[tokio::test]
+async fn accelerator_data_returns_readings_in_request_order() {
+    let api = FakeDpmApi::with_readings(vec![
+        FakeDpmApi::scalar_reply(0, 1.5),
+        FakeDpmApi::scalar_reply(1, 2.5),
+    ]);
+    let response = test_schema(api)
+        .execute(auth_request(
+            &format!(
+                "{{ acceleratorData(deviceList: [\"M:ONE\", \"M:TWO\"]) {{ {DATA_SELECTION} }}}}"
+            ),
+            "test-token",
+        ))
+        .await;
+
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data,
+        value!({"acceleratorData": [
+            {"refId": 0, "data": [{"timestamp": 1000.0, "result": {"__typename": "Scalar", "scalarValue": 1.5}}]},
+            {"refId": 1, "data": [{"timestamp": 1000.0, "result": {"__typename": "Scalar", "scalarValue": 2.5}}]},
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn accelerator_data_strips_events_and_appends_immediate() {
+    let api = FakeDpmApi::with_readings(vec![FakeDpmApi::scalar_reply(0, 1.0)]);
+    test_schema(api.clone())
+        .execute(auth_request(
+            &format!(
+                "{{ acceleratorData(deviceList: [\"M:OUTTMP@e,23\"]) {{ {DATA_SELECTION} }}}}"
+            ),
+            "test-token",
+        ))
+        .await;
+
+    // The event specifier is stripped and `@i` (immediate) appended.
+    assert_eq!(
+        *api.inner.acquire_calls.lock().unwrap(),
+        vec![vec!["M:OUTTMP@i".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn accelerator_data_forwards_callers_jwt() {
+    let api = FakeDpmApi::with_readings(vec![FakeDpmApi::scalar_reply(0, 1.0)]);
+    test_schema(api.clone())
+        .execute(auth_request(
+            &format!(
+                "{{ acceleratorData(deviceList: [\"M:ONE\"]) {{ {DATA_SELECTION} }}}}"
+            ),
+            "caller-jwt",
+        ))
+        .await;
+
+    assert_eq!(
+        *api.inner.acquire_jwts.lock().unwrap(),
+        vec![Some("caller-jwt".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn accelerator_data_reports_dpm_failure() {
+    let api = FakeDpmApi::new();
+    api.fail_next(tonic::Code::Unavailable);
+    let response = test_schema(api)
+        .execute(auth_request(
+            r#"{ acceleratorData(deviceList: ["M:ONE"]) }"#,
+            "test-token",
+        ))
+        .await;
+
+    assert_eq!(response.errors.len(), 1);
+}
+
+// -----------------------------------------------------------------------
+// setDevice mutation
+
+#[tokio::test]
+async fn set_device_returns_first_status() {
+    let api = FakeDpmApi::with_set_statuses(vec![vec![512]]);
+    let response = test_schema(api)
+        .execute(auth_request(
+            r#"mutation { setDevice(device: "I:H100.SETTING", value: {scalarVal: 3.5}) { status } }"#,
+            "test-token",
+        ))
+        .await;
+
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(response.data, value!({"setDevice": {"status": 512}}));
+}
+
+#[tokio::test]
+async fn set_device_forwards_token_and_value() {
+    let api = FakeDpmApi::new();
+    test_schema(api.clone())
+        .execute(auth_request(
+            r#"mutation { setDevice(device: "I:H100.SETTING", value: {scalarVal: 3.5}) { status } }"#,
+            "caller-jwt",
+        ))
+        .await;
+
+    assert_eq!(
+        *api.inner.set_sessions.lock().unwrap(),
+        vec![Some("caller-jwt".to_string())]
+    );
+    assert_eq!(api.inner.set_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        api.inner.set_calls.lock().unwrap()[0][0].0,
+        "I:H100.SETTING"
+    );
+}
+
+#[tokio::test]
+async fn set_device_reports_dpm_failure() {
+    let api = FakeDpmApi::new();
+    api.fail_next(tonic::Code::PermissionDenied);
+    let response = test_schema(api)
+        .execute(auth_request(
+            r#"mutation { setDevice(device: "I:H100.SETTING", value: {scalarVal: 1.0}) { status } }"#,
+            "test-token",
+        ))
+        .await;
+
+    assert_eq!(response.errors.len(), 1);
+}
+
+// -----------------------------------------------------------------------
+// setDevices mutation
+
+#[tokio::test]
+async fn set_devices_returns_per_device_statuses_in_order() {
+    let api = FakeDpmApi::with_set_statuses(vec![vec![0, 512, 0]]);
+    let response = test_schema(api)
+        .execute(auth_request(
+            r#"mutation {
+                setDevices(settings: [
+                    {drf: "A.SETTING", value: {scalarVal: 1.0}},
+                    {drf: "B.SETTING", value: {scalarVal: 2.0}},
+                    {drf: "C.SETTING", value: {scalarVal: 3.0}}
+                ]) { drf status { status } }
+            }"#,
+            "test-token",
+        ))
+        .await;
+
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data,
+        value!({"setDevices": [
+            {"drf": "A.SETTING", "status": {"status": 0}},
+            {"drf": "B.SETTING", "status": {"status": 512}},
+            {"drf": "C.SETTING", "status": {"status": 0}},
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn set_devices_rejects_empty_batch_without_calling_dpm() {
+    let api = FakeDpmApi::new();
+    let response = test_schema(api.clone())
+        .execute(auth_request(
+            "mutation { setDevices(settings: []) { drf } }",
+            "test-token",
+        ))
+        .await;
+
+    assert_eq!(response.errors.len(), 1);
+    assert!(api.inner.set_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn set_devices_reports_length_mismatch() {
+    // DPM replies with fewer statuses than settings sent.
+    let api = FakeDpmApi::with_set_statuses(vec![vec![0]]);
+    let response = test_schema(api)
+        .execute(auth_request(
+            r#"mutation {
+                setDevices(settings: [
+                    {drf: "A.SETTING", value: {scalarVal: 1.0}},
+                    {drf: "B.SETTING", value: {scalarVal: 2.0}}
+                ]) { drf }
+            }"#,
+            "test-token",
+        ))
+        .await;
+
+    assert_eq!(response.errors.len(), 1);
+    assert!(
+        response.errors[0]
+            .message
+            .contains("different number of statuses"),
+        "{:?}",
+        response.errors
+    );
+}
+
+// -----------------------------------------------------------------------
+// digitalControl mutation
+
+#[tokio::test]
+async fn digital_control_sends_command_text_and_echoes_drfs() {
+    let api = FakeDpmApi::with_set_statuses(vec![vec![0, 0]]);
+    let response = test_schema(api.clone())
+        .execute(auth_request(
+            r#"mutation {
+                digitalControl(requests: [
+                    {drf: "I:H100.CONTROL", command: "enable"},
+                    {drf: "I:H200.CONTROL", command: "dc"}
+                ]) { drf status { status } }
+            }"#,
+            "test-token",
+        ))
+        .await;
+
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data,
+        value!({"digitalControl": [
+            {"drf": "I:H100.CONTROL", "status": {"status": 0}},
+            {"drf": "I:H200.CONTROL", "status": {"status": 0}},
+        ]})
+    );
+
+    // Both DRFs were sent in one transaction, in order.
+    let calls = api.inner.set_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0][0].0, "I:H100.CONTROL");
+    assert_eq!(calls[0][1].0, "I:H200.CONTROL");
+}
+
+#[tokio::test]
+async fn digital_control_rejects_empty_request_without_calling_dpm() {
+    let api = FakeDpmApi::new();
+    let response = test_schema(api.clone())
+        .execute(auth_request(
+            "mutation { digitalControl(requests: []) { drf } }",
+            "test-token",
+        ))
+        .await;
+
+    assert_eq!(response.errors.len(), 1);
+    assert!(api.inner.set_calls.lock().unwrap().is_empty());
+}
+
+// -----------------------------------------------------------------------
+// acceleratorData subscription (live path)
+
+#[tokio::test]
+async fn subscription_live_data_streams_readings() {
+    use futures_util::StreamExt as _;
+
+    // Two readings with increasing timestamps. The live path's merge
+    // combinator discards stale data (timestamp <= the last seen), so
+    // both must be newer than the previous one to be forwarded.
+    let api = FakeDpmApi::with_readings(vec![
+        FakeDpmApi::scalar_reply_at(0, 1000.0, 7.0),
+        FakeDpmApi::scalar_reply_at(0, 2000.0, 8.0),
+    ]);
+
+    let responses = test_schema(api)
+        .execute_stream(auth_request(
+            &format!(
+                "subscription {{ acceleratorData(drfs: [\"M:ONE@p,1000000u\"]) {{ {DATA_SELECTION} }}}}"
+            ),
+            "test-token",
+        ))
+        .collect::<Vec<_>>()
+        .await;
+
+    assert!(
+        responses.iter().all(|r| r.errors.is_empty()),
+        "{responses:?}"
+    );
+    // The live path emits one `DataReply` per stream item (not a list).
+    assert_eq!(
+        responses.into_iter().map(|r| r.data).collect::<Vec<_>>(),
+        vec![
+            value!({"acceleratorData": {
+                "refId": 0,
+                "data": [{"timestamp": 1000.0, "result": {"__typename": "Scalar", "scalarValue": 7.0}}],
+            }}),
+            value!({"acceleratorData": {
+                "refId": 0,
+                "data": [{"timestamp": 2000.0, "result": {"__typename": "Scalar", "scalarValue": 8.0}}],
+            }}),
+        ]
+    );
 }

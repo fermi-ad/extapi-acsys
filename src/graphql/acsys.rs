@@ -1,4 +1,4 @@
-use std::{collections::HashSet, pin::Pin, sync::Arc};
+use std::{collections::HashSet, marker::PhantomData, pin::Pin, sync::Arc};
 
 use async_graphql::{Context, Error, Object, Result, Subscription};
 use async_stream::stream;
@@ -19,7 +19,6 @@ use crate::{
     config::ExtapiGlobalConfig,
     g_rpc::{
         clock, devdb,
-        dpm::{self, Connection},
         proto::services::{
             daq::{self, reading_reply},
             devdb::{PlotConfigResult, plot_config_result},
@@ -33,8 +32,11 @@ use super::types as global;
 
 // Pull in our local types.
 
+pub mod api;
 mod datastream;
 pub mod types;
+
+use api::DpmApi;
 
 #[cfg(test)]
 mod tests;
@@ -103,17 +105,26 @@ fn xlat_reply(e: Result<daq::ReadingReply, Status>) -> global::DataReply {
     }
 }
 
-// Create a zero-sized struct to attach the GraphQL handlers.
+// Create a zero-sized struct to attach the GraphQL handlers. The API type
+// is a generic parameter so the production build monomorphizes to
+// `GrpcDpmApi` with no runtime dispatch; tests substitute a fake.
 
-#[derive(Default)]
-pub struct ACSysQueries;
+pub struct ACSysQueries<A: DpmApi> {
+    _api: PhantomData<A>,
+}
+
+impl<A: DpmApi> Default for ACSysQueries<A> {
+    fn default() -> Self {
+        Self { _api: PhantomData }
+    }
+}
 
 // Define the schema's query entry points. Any methods defined in this
 // section will appear in the schema.
 
 #[doc = "These queries are used to access accelerator data."]
 #[Object]
-impl ACSysQueries {
+impl<A: DpmApi> ACSysQueries<A> {
     #[doc = "Retrieve the next data point for the specified devices.
 
 Depending upon the event in the DRF string, the data may come back \
@@ -146,17 +157,18 @@ immediately or after a delay."]
         let mut results: Vec<global::DataReply> =
             vec![global::DataReply::default(); drfs.len()];
 
-        let mut s = dpm::acquire_devices(
-            ctxt.data::<Connection>()?,
-            ctxt.data::<AuthInfo>()
-                .ok()
-                .and_then(AuthInfo::token)
-                .as_ref(),
-            drfs.clone(),
-        )
-        .await
-        .unwrap()
-        .into_inner();
+        let mut s = ctxt
+            .data::<A>()?
+            .acquire_devices(
+                ctxt.data::<AuthInfo>()
+                    .ok()
+                    .and_then(AuthInfo::token)
+                    .as_ref(),
+                drfs.clone(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
 
         while let Some(reply) = s.next().await {
             match reply {
@@ -251,11 +263,18 @@ that is included in the request."]
     }
 }
 
-#[derive(Default)]
-pub struct ACSysMutations;
+pub struct ACSysMutations<A: DpmApi> {
+    _api: PhantomData<A>,
+}
+
+impl<A: DpmApi> Default for ACSysMutations<A> {
+    fn default() -> Self {
+        Self { _api: PhantomData }
+    }
+}
 
 #[Object]
-impl ACSysMutations {
+impl<A: DpmApi> ACSysMutations<A> {
     #[doc = "Sends a setting to a device.
 
 Not all devices can be set -- most are read-only. To be able to set a \
@@ -278,13 +297,10 @@ Not all devices can be set -- most are read-only. To be able to set a \
     ) -> Result<global::StatusReply> {
         let token = ctxt.data::<AuthInfo>()?.token();
         let now = tokio::time::Instant::now();
-        let result = dpm::set_device(
-            ctxt.data::<Connection>().unwrap(),
-            token,
-            device.clone(),
-            value.into(),
-        )
-        .await;
+        let result = ctxt
+            .data::<A>()?
+            .set_device(token, device.clone(), value.into())
+            .await;
 
         info!("done in {} μs", now.elapsed().as_micros());
 
@@ -322,7 +338,7 @@ This replaces ACL's `set_list` and is the batch form of `setDevice`. Each \
         let now = tokio::time::Instant::now();
 
         let results = types::apply_settings(
-            ctxt.data::<Connection>().unwrap(),
+            ctxt.data::<A>()?,
             token,
             pairs,
             drfs,
@@ -370,7 +386,7 @@ NOTE: this mutation is possibly redundant with `setDevices`, since DPM \
         let now = tokio::time::Instant::now();
 
         let results = types::apply_settings(
-            ctxt.data::<Connection>().unwrap(),
+            ctxt.data::<A>()?,
             token,
             pairs,
             drfs,
@@ -596,8 +612,15 @@ struct ArchiverEvent {
     pub val: ArchiverValue,
 }
 
-#[derive(Default)]
-pub struct ACSysSubscriptions;
+pub struct ACSysSubscriptions<A: DpmApi> {
+    _api: PhantomData<A>,
+}
+
+impl<A: DpmApi> Default for ACSysSubscriptions<A> {
+    fn default() -> Self {
+        Self { _api: PhantomData }
+    }
+}
 
 // Converts an f64 representing time since the epoch into an RFC
 // 3339 string.
@@ -642,7 +665,7 @@ fn transform_event(event: ArchiverEvent) -> global::DataReply {
 
 // Private methods used by subscriptions.
 
-impl ACSysSubscriptions {
+impl<A: DpmApi> ACSysSubscriptions<A> {
     // Returns a stream of live data for a list of devices. If an
     // end-time is specified, the stream will end once it is reached.
 
@@ -657,15 +680,16 @@ impl ACSysSubscriptions {
 
         // Make the gRPC data request to DPM.
 
-        match dpm::acquire_devices(
-            ctxt.data::<Connection>().unwrap(),
-            ctxt.data::<AuthInfo>()
-                .ok()
-                .and_then(AuthInfo::token)
-                .as_ref(),
-            processed_drfs,
-        )
-        .await
+        match ctxt
+            .data::<A>()?
+            .acquire_devices(
+                ctxt.data::<AuthInfo>()
+                    .ok()
+                    .and_then(AuthInfo::token)
+                    .as_ref(),
+                processed_drfs,
+            )
+            .await
         {
             Ok(s) => Ok(tokio_stream::StreamExt::filter_map(
                 s.into_inner(),
@@ -856,15 +880,16 @@ impl ACSysSubscriptions {
 
         // Make the gRPC data request to DPM.
 
-        match dpm::acquire_devices(
-            ctxt.data::<Connection>().unwrap(),
-            ctxt.data::<AuthInfo>()
-                .ok()
-                .and_then(AuthInfo::token)
-                .as_ref(),
-            vec![drf],
-        )
-        .await
+        match ctxt
+            .data::<A>()?
+            .acquire_devices(
+                ctxt.data::<AuthInfo>()
+                    .ok()
+                    .and_then(AuthInfo::token)
+                    .as_ref(),
+                vec![drf],
+            )
+            .await
         {
             Ok(s) => Ok(datastream::as_archive_stream(
                 tokio_stream::StreamExt::map(s.into_inner(), xlat_reply),
@@ -1269,7 +1294,7 @@ impl ACSysSubscriptions {
 }
 
 #[Subscription]
-impl ACSysSubscriptions {
+impl<A: DpmApi> ACSysSubscriptions<A> {
     #[doc = "Retrieve data from accelerator devices.
 
 Accepts a list of DRF strings and streams the resulting data. The \
@@ -1351,7 +1376,7 @@ live data."]
         // time for the data to also be saved in a data logger.
 
         let s_live = if need_live {
-            Some(ACSysSubscriptions::live_data(ctxt, &drfs, start_live).await?)
+            Some(Self::live_data(ctxt, &drfs, start_live).await?)
         } else {
             None
         };
@@ -1366,22 +1391,14 @@ live data."]
             // correct ref ID with the stream.
 
             for (ref_id, drf) in drfs.into_iter().enumerate() {
-                let epics_result = ACSysSubscriptions::epics_archived_data(
-                    &drf,
-                    st,
-                    archived_end,
-                )
-                .await;
+                let epics_result =
+                    Self::epics_archived_data(&drf, st, archived_end).await;
                 let actual = match epics_result {
                     Ok(epics) => Either::Left(epics),
                     Err(_) => {
-                        let acnet = ACSysSubscriptions::archived_data(
-                            ctxt,
-                            &drf,
-                            st,
-                            archived_end,
-                        )
-                        .await?;
+                        let acnet =
+                            Self::archived_data(ctxt, &drf, st, archived_end)
+                                .await?;
 
                         Either::Right(acnet)
                     }
