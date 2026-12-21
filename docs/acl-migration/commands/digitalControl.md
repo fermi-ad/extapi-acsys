@@ -72,3 +72,32 @@ type DigitalControlResult {
 
 - `DeviceFilter` variant (D10) — follow-up.
 - `onlyIfNeeded` (`/check_status`) — follow-up.
+
+## Verification against ACL behavior
+
+Verified against the `digital_control` / `digital_control_list` / `set` help
+texts (Phase 2 pass 2, recorded in `COMMANDS.md`), not against a live ACL
+session — no ACL installation is available in this environment. Edge cases
+confirmed from the help text:
+
+- **Per-device commands** (`individual_commands`): ACL sends a different
+  command string per device in one call. Our `{drf, command}` per-entry shape
+  reproduces this exactly; order is preserved in the result list.
+- **`/check_status`** ("only set if not already in that state"): ACL reads the
+  device first and skips the set when already in the target state. Dropped for
+  v1 (see above); `onlyIfNeeded` is the follow-up. Note this is a
+  read-then-set race in ACL too — our deferred version should document the
+  same caveat.
+- **Command text passthrough**: ACL passes the control string (e.g. `enable`,
+  `dc`, `ramp`) through to the basic-control property; DPM does the mapping
+  (D11). No control-scaling lookup happens in this service — confirmed by the
+  `set` help text listing these as plain control strings.
+- **State-machine strings excluded**: `on`/`off`/`reset`/`positive`/`negative`/
+  `polarity`/`ramp_mode`/`toggle`/`turn`/`activate`/`deactivate` are ACNET
+  structure field access and are **not** accepted as `command` text here
+  (D23); DRF + the JSON-object value union covers them.
+- **Empty request list**: rejected with a GraphQL error before any DPM call
+  (tested).
+- **Partial failure**: DPM returns one ACNET status per setting; a rejected
+  device does not fail the batch — the client sees the per-device status
+  (matches ACL's per-device status reporting).

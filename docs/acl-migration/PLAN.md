@@ -112,18 +112,55 @@ searching for the literal command name plus ` : `.
       archiving, …) to spot shared types and shared gRPC needs.
 
 ### Phase 2 – Rank
-- [ ] Score each "Port" command on: data source (DPM-only < existing gRPC <
+- [x] Score each "Port" command on: data source (DPM-only < existing gRPC <
       new DB gRPC), number of options, need for new types, mutation risk,
       streaming needs.
-- [ ] Produce the sorted list in `COMMANDS.md` with the easiest few flagged as
+- [x] Produce the sorted list in `COMMANDS.md` with the easiest few flagged as
       **pilot commands**.
-- [ ] Identify the DB-dependent commands and cluster them so we can ask the DB
+- [x] Identify the DB-dependent commands and cluster them so we can ask the DB
       service team for one batch of messages rather than many small asks.
 
 ### Phase 3 – Pilot (2–3 simple commands)
-- [ ] Implement the pilots end to end following the Definition of Done.
-- [ ] Retrospective: is the process, the per-command doc template, the module
+- [x] Implement the pilots end to end following the Definition of Done.
+- [x] Retrospective: is the process, the per-command doc template, the module
       layout, and the testing approach still right? Update this plan.
+
+#### Phase 3 retrospective (2026-12-21)
+
+**Process.** The design-note-first flow worked: both pilots were small enough
+that the note *was* the implementation plan, and the owner-decision log (D1–D28)
+removed every unknown before code was written. Keep it. One friction point:
+the Definition of Done's "verified against ACL's actual behavior" item could
+not be done against a live ACL session (none available in this environment);
+both design notes now record verification against the ACL help texts instead,
+with the limitation stated. For Phase 4 commands, treat help-text verification
+as the default and flag any command whose behavior can only be confirmed live.
+
+**Per-command doc template.** The template used (operation kind, placement,
+options kept/dropped, data sources, return type, errors/auth, test plan, open
+items, verification) is right-sized — it forced the D-decision mapping to be
+explicit and caught the `digitalControl`/`setDevices` redundancy question
+(D28) early. Keep it; add the "Verification against ACL behavior" section as a
+standard part of the template.
+
+**Module layout.** `src/graphql/acsys/types.rs` for shared input/output types,
+`api.rs` for the `*Api` trait, `tests.rs` for tests, and one
+`docs/acl-migration/commands/<name>.md` per command all held up. The shared
+`apply_settings` helper (used by both mutations) showed that sibling commands
+in the same domain should share helpers from the start rather than after the
+third duplication. No changes needed.
+
+**Testing approach.** The `*Api` trait + `FakeDpmApi` mock pattern is
+sustainable and cheap: adding a mutation required only new trait methods on
+the fake. The post-pilot error-handling bug (all gRPC failures collapsed into
+one message) argues for a standing rule in Phase 4: **every resolver test
+suite must include at least one upstream-failure test per error path**, not
+just the happy path and the length-mismatch case.
+
+**Build environment.** `cmake` is unavailable on the pilot machine, so builds
+use `--no-default-features` (drops `kafka`). This is fine for `/acsys` work
+but Phase 4 commands touching `/alarms/s` subscriptions must be built with
+default features in the devcontainer before being marked done.
 
 ### Phase 4 – Main loop (repeat per command in sorted order)
 For each command: read its C source (only that command's files) → design note →
@@ -302,3 +339,17 @@ Open questions are listed at the end of `COMMANDS.md`.
   - **Data stores**: `sr_set`
   
   All PORT command help texts have been read and recorded in `COMMANDS.md`. Phase 1 is now complete. Ready to proceed to Phase 3 (pilot implementation) or Phase 4 (main loop) as appropriate.
+- 2026-12-21: Phase 2 checkboxes marked complete — the ranking work itself was
+  finished on 2026-12-18 (see the "Phase 2: complexity ranking and pilots"
+  section of `COMMANDS.md` and the 2026-12-18 session log entry); only the
+  tracker in this document was stale. Next: Phase 3 retrospective, then Phase 4.
+- 2026-12-21: **Phase 3 complete.** Retrospective written above (process, doc
+  template, module layout, testing approach, build environment all confirmed
+  workable; two standing rules added for Phase 4: help-text verification is
+  the default when no live ACL is available, and every resolver test suite
+  must include an upstream-failure test per error path). Added
+  "Verification against ACL behavior" sections to both pilot design notes
+  (verified against ACL help texts; no live ACL session available). README
+  gained a "Batch device settings (`/acsys`)" section documenting
+  `setDevices`/`digitalControl` and the `setDevice` deprecation. Next:
+  Phase 4 main loop, starting with rank #3 (`DeviceFilter` expansion).

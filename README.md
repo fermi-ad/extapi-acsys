@@ -89,6 +89,23 @@ The gRPC service runs one in-memory replica, so restarting it clears the directo
 
 Pass the revision from the last read or save as `expectedRevision` on updates and deletes. Stale revisions return `CONFLICT`, missing write targets return `NOT_FOUND`, and page content rejected by a resolver returns `BAD_USER_INPUT`. Schema violations, such as supplying two entry variants in one input object, return GraphQL validation or input coercion errors.
 
+### Batch device settings (`/acsys`)
+
+`setDevices(settings: [{drf, value}])` sets many devices in one DPM
+`ApplySettings` transaction and returns one ACNET status per setting, in the
+same order as the input. A rejected device does not fail the batch; the client
+sees its per-device status. `setDevice` (single device) is deprecated in favor
+of `setDevices`.
+
+`digitalControl(requests: [{drf, command}])` sends a digital-control command
+string (e.g. `enable`, `dc`, `ramp`) to each device's basic-control property;
+DPM maps the text to the raw value. It returns one status per request, in
+order.
+
+Both mutations forward the caller's bearer token to DPM (D3); requests without
+a token are rejected by DPM. Design notes:
+[`docs/acl-migration/commands/`](docs/acl-migration/commands/).
+
 ### Error IDs in responses
 
 Alarms and MI8 Autotune requests intentionally return a generic error message that includes an **Error ID** (a UUID). The underlying error details are logged server-side.
