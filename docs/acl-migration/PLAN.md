@@ -12,6 +12,12 @@ session. Per-command design notes live in `docs/acl-migration/commands/<name>.md
 node info, scaling, alarms, etc.) is reachable through the GraphQL schema, so
 Python/Dart clients don't need ACL.
 
+**Goal:** GraphQL schema must be normalized and consistent across query/subscription schemas.
+- Avoid generic names like `acceleratorData` - use domain-specific names like `device` with nested fields
+- Design for streaming: subscriptions should return periodic updates of the same structure
+- New queries must follow GraphQL best practices for schema design
+- **Abstract endpoint complexity**: With a top-level `device` field, resolvers determine where to retrieve data (e.g., `/devdb` for metadata, `/acsys` for live data) instead of requiring clients to know which endpoint to query
+
 **Non-goals (do NOT port):**
 
 - Language constructs: loops, conditionals, subroutines, variables,
@@ -29,6 +35,7 @@ Python/Dart clients don't need ACL.
   available in `rust-grpc-lib`.
 - Each command is finished (implemented, tested, documented) before the next
   one is started. Blocked commands are parked, not half-done.
+- **API refactoring deferred:** We cannot refactor the existing API yet because clients are using the old interface. However, we must remember to clean up the API during the migration and ensure new queries follow GraphQL best practices.
 
 ## Existing schema we must fit into (as of this plan)
 
@@ -136,6 +143,7 @@ and we continue with the next unblocked one.
 ### Phase 6 – Wrap-up
 - [ ] Cross-check: anything in ACL help not accounted for in `COMMANDS.md`?
 - [ ] Remove duplicated/overlapping schema fields; final schema review.
+- [ ] **API cleanup:** refactor `acceleratorData` into normalized `device` type with nested `reading` field; ensure all queries/subscriptions follow GraphQL best practices.
 - [ ] Client migration notes (ACL → GraphQL cookbook for Python/Dart users).
 
 ## Progress tracker
@@ -277,3 +285,12 @@ Open questions are listed at the end of `COMMANDS.md`.
   length-mismatch message is reserved for the wrong-status-count case. Added a
   test asserting the two messages stay distinct. `cargo build`, `cargo test`
   (248 passed), `cargo clippy`, `cargo fmt` clean.
+- 2026-12-21: Added GraphQL schema normalization goal to PLAN.md. Established that
+  `acceleratorData` is a poor name for collecting data - better design would be
+  `device` as top-level field containing device meta information and a `reading`
+  field with latest reading. For subscriptions, clients get stream of results
+  (reading field returns periodic updated data). **Key benefit**: With a top-level
+  `device` field, resolvers determine where to retrieve data (e.g., `/devdb` for
+  metadata, `/acsys` for live data) instead of requiring clients to know which
+  endpoint to query. API refactoring deferred until clients migrate from old
+  interface, but new queries must follow GraphQL best practices.
