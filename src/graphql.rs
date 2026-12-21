@@ -7,6 +7,9 @@ use crate::{
     config::ExtapiGlobalConfig,
     g_rpc::dpm::build_connection,
     graphql::{
+        acsys::{
+            ACSysMutations, ACSysQueries, ACSysSubscriptions, api::GrpcDpmApi,
+        },
         auth_handlers::{
             graphql_handler, graphql_ws_handler, unr_graphql_handler,
         },
@@ -79,15 +82,15 @@ async fn create_acsys_router(global_config: Arc<ExtapiGlobalConfig>) -> Router {
     const S_ENDPOINT: &str = "/acsys/s";
 
     let schema = Schema::build(
-        acsys::ACSysQueries,
-        acsys::ACSysMutations,
-        acsys::ACSysSubscriptions,
+        ACSysQueries::<GrpcDpmApi>::default(),
+        ACSysMutations::<GrpcDpmApi>::default(),
+        ACSysSubscriptions::<GrpcDpmApi>::default(),
     )
-    .data(
+    .data(GrpcDpmApi::new(
         build_connection()
             .await
             .expect("couldn't make connection to DPM"),
-    )
+    ))
     .data(global_config)
     .finish();
 

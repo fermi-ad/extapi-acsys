@@ -100,6 +100,13 @@ pub struct AuthInfo {
 }
 
 impl AuthInfo {
+    /// Builds an `AuthInfo` from a bearer token. Used by tests that inject
+    /// auth data into a request.
+    #[cfg(test)]
+    pub fn new(bearer_token: Option<String>) -> Self {
+        Self { bearer_token }
+    }
+
     pub fn token(&self) -> Option<String> {
         self.bearer_token.clone()
     }
