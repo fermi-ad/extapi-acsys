@@ -1,12 +1,16 @@
 //! ACSys acquisition and settings client for the shared DPM pool.
 
-use super::proto::{
-    common::device,
-    services::daq::{
-        ReadingList, ReadingReply, Setting, SettingList, SettingReply,
-        daq_client::DaqClient,
+use super::{
+    health,
+    proto::{
+        common::device,
+        services::daq::{
+            ReadingList, ReadingReply, Setting, SettingList, SettingReply,
+            daq_client::DaqClient,
+        },
     },
 };
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use rust_grpc_lib::tonic::{
     self,
     transport::{Channel, Endpoint, Error},
@@ -20,7 +24,10 @@ type TonicStreamResult<T> =
     Result<tonic::Response<tonic::Streaming<T>>, tonic::Status>;
 type _TonicQueryResult<T> = Result<T, tonic::Status>;
 
-pub(crate) const DPM_HOSTS: [&str; 14] = [
+#[cfg(test)]
+mod tests;
+
+const DPM_HOSTS: [&str; 14] = [
     "http://dce01:50051",
     "http://dce02:50051",
     "http://dce03:50051",
@@ -45,6 +52,21 @@ pub async fn build_connection() -> Result<Connection, Error> {
     let channel = Channel::balance_list(endpoints);
 
     Ok(Connection(DaqClient::new(channel)))
+}
+
+pub(crate) async fn is_ready() -> bool {
+    pool_ready(DPM_HOSTS).await
+}
+
+async fn pool_ready<'a>(hosts: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut checks: FuturesUnordered<_> =
+        hosts.into_iter().map(health::is_ready).collect();
+    while let Some(passed) = checks.next().await {
+        if passed {
+            return true;
+        }
+    }
+    false
 }
 
 #[instrument(skip(conn, jwt, devices))]

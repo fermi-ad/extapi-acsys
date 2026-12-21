@@ -218,11 +218,6 @@ impl ExtapiGlobalConfig {
         ]
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_required_for_test(&mut self, keys: &str) {
-        self.required = self.check_required(Some(keys)).unwrap();
-    }
-
     pub fn required_upstreams(
         &self,
     ) -> impl Iterator<Item = (&'static str, ProbeTarget<'_>)> {

@@ -10,6 +10,7 @@ mod config;
 mod g_rpc;
 mod graphql;
 mod health;
+mod upstream_checks;
 
 #[derive(Parser)]
 #[command(about = "GraphQL API server")]

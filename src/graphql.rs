@@ -15,7 +15,7 @@ use crate::{
             api::{GrpcUnrApi, UnrApi},
         },
     },
-    health,
+    health, upstream_checks,
 };
 use async_graphql::{EmptyMutation, EmptySubscription, Schema};
 use axum::{Router, body::Bytes, response::Html, routing::get};
@@ -586,7 +586,7 @@ async fn create_site(cfg: Arc<ExtapiGlobalConfig>) -> Router {
             || create_wscan_router(Arc::clone(&cfg)),
         )
         .finish()
-        .merge(health::router(cfg))
+        .merge(health::router(upstream_checks::required(&cfg)))
 }
 
 // Starts the web server that receives GraphQL queries. The
