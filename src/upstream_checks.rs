@@ -44,7 +44,13 @@ fn independent_upstreams(
 
 fn make_check((name, target): (&'static str, ProbeTarget<'_>)) -> Check {
     match target {
-        ProbeTarget::Dpm => Check::new(name, |_| dpm::is_ready()),
+        ProbeTarget::Dpm => {
+            let probe = dpm::ReadinessProbe::new();
+            Check::new(name, move |_| {
+                let probe = probe.clone();
+                async move { probe.is_ready().await }
+            })
+        }
         ProbeTarget::Grpc(Upstream::Enabled(config)) => {
             let host = config.host_addr.clone();
             Check::new(name, move |_| {

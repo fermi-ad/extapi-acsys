@@ -1,6 +1,9 @@
 //! Common readiness check for gRPC endpoints without application-specific requests.
 
-use rust_grpc_lib::tonic::{Code, transport::Endpoint};
+use rust_grpc_lib::tonic::{
+    Code,
+    transport::{Channel, Endpoint},
+};
 use tonic_health::pb::{
     HealthCheckRequest, health_check_response::ServingStatus,
     health_client::HealthClient,
@@ -16,6 +19,10 @@ pub(crate) async fn is_ready(host: &str) -> bool {
     let Ok(channel) = endpoint.connect().await else {
         return false;
     };
+    channel_is_ready(channel).await
+}
+
+pub(super) async fn channel_is_ready(channel: Channel) -> bool {
     match HealthClient::new(channel)
         .check(HealthCheckRequest::default())
         .await

@@ -1,5 +1,7 @@
 //! ACSys acquisition and settings client for the shared DPM pool.
 
+use std::sync::Arc;
+
 use super::{
     health,
     proto::{
@@ -54,19 +56,39 @@ pub async fn build_connection() -> Result<Connection, Error> {
     Ok(Connection(DaqClient::new(channel)))
 }
 
-pub(crate) async fn is_ready() -> bool {
-    pool_ready(DPM_HOSTS).await
+#[derive(Clone)]
+pub(crate) struct ReadinessProbe {
+    channels: Arc<[Channel]>,
 }
 
-async fn pool_ready<'a>(hosts: impl IntoIterator<Item = &'a str>) -> bool {
-    let mut checks: FuturesUnordered<_> =
-        hosts.into_iter().map(health::is_ready).collect();
-    while let Some(passed) = checks.next().await {
-        if passed {
-            return true;
+impl ReadinessProbe {
+    pub(crate) fn new() -> Self {
+        Self::from_endpoints(DPM_HOSTS.into_iter().map(Endpoint::from_static))
+    }
+
+    fn from_endpoints(endpoints: impl IntoIterator<Item = Endpoint>) -> Self {
+        Self {
+            channels: endpoints
+                .into_iter()
+                .map(|endpoint| endpoint.connect_lazy())
+                .collect(),
         }
     }
-    false
+
+    pub(crate) async fn is_ready(&self) -> bool {
+        let mut checks: FuturesUnordered<_> = self
+            .channels
+            .iter()
+            .cloned()
+            .map(health::channel_is_ready)
+            .collect();
+        while let Some(passed) = checks.next().await {
+            if passed {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[instrument(skip(conn, jwt, devices))]
