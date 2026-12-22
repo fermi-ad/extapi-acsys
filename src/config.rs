@@ -278,6 +278,11 @@ impl ExtapiGlobalConfig {
             .for_each(Disabled::warn);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_required_upstreams(&mut self, required: &str) {
+        self.required = self.check_required(Some(required)).unwrap();
+    }
+
     /// Fails if `required` (a `REQUIRED_UPSTREAMS` value) names an unknown
     /// key, or an upstream that is disabled. Reports every problem at once.
     fn check_required(

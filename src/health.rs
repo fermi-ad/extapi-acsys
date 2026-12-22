@@ -42,7 +42,7 @@ impl Check {
         }
     }
 
-    async fn passes(&self) -> bool {
+    pub(crate) async fn passes(&self) -> bool {
         time::timeout(CHECK_TIMEOUT, (self.run)(CHECK_TIMEOUT))
             .await
             .unwrap_or(false)

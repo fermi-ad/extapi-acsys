@@ -10,7 +10,7 @@ use tonic_health::pb::{
 };
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 pub(crate) async fn is_ready(host: &str) -> bool {
     let Ok(endpoint) = Endpoint::from_shared(host.to_owned()) else {

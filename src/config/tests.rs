@@ -301,20 +301,18 @@ fn required_upstreams_unset_or_blank_allows_everything_disabled() {
 }
 
 #[test]
-fn required_upstreams_pass_when_listed_upstreams_are_enabled() {
+fn required_upstreams_deduplicate_enabled_keys() {
     let config = with_disabled_devdb_and_unr();
     assert_eq!(
-        config.check_required(Some("blm, clock")),
+        config.check_required(Some("blm, clock, blm")),
         Ok(vec!["blm", "clock"])
     );
 }
 
 #[test]
 #[serial]
-fn dpm_is_selected_without_a_host_setting() {
-    let config = with_env(&["DPM_GRPC_HOST"], None, || {
-        with_env(&["REQUIRED_UPSTREAMS"], Some("dpm, dpm"), global_config)
-    });
+fn required_upstreams_select_dpm_target() {
+    let config = with_env(&["REQUIRED_UPSTREAMS"], Some("dpm"), global_config);
     let selected: Vec<_> = config.required_upstreams().collect();
     assert!(matches!(selected.as_slice(), [("dpm", ProbeTarget::Dpm)]));
 }

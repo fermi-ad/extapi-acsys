@@ -13,17 +13,20 @@ use crate::{
 mod kafka;
 
 pub(crate) fn router(config: &ExtapiGlobalConfig) -> Router {
+    let (requirement, checks) = configured_checks(config);
+    health::router(requirement, checks)
+}
+
+fn configured_checks(config: &ExtapiGlobalConfig) -> (Requirement, Vec<Check>) {
     match config.readiness_policy {
-        ReadinessPolicy::LocalOnly => {
-            health::router(Requirement::All, Vec::new())
-        }
+        ReadinessPolicy::LocalOnly => (Requirement::All, Vec::new()),
         ReadinessPolicy::AnyUpstream => {
             let mut checks: Vec<_> =
                 independent_upstreams(config).map(make_check).collect();
             checks.push(Check::new("faas", |_| faas_api::is_ready()));
-            health::router(Requirement::Any, checks)
+            (Requirement::Any, checks)
         }
-        ReadinessPolicy::AllRequired => health::router(
+        ReadinessPolicy::AllRequired => (
             Requirement::All,
             config.required_upstreams().map(make_check).collect(),
         ),
@@ -65,14 +68,48 @@ fn make_check((name, target): (&'static str, ProbeTarget<'_>)) -> Check {
                 kafka::is_ready(config.clone(), budget)
             })
         }
-        _ => Check::new(name, |_| std::future::ready(false)),
+        ProbeTarget::Grpc(Upstream::Disabled(_)) => {
+            Check::new(name, |_| std::future::ready(false))
+        }
+        #[cfg(feature = "kafka")]
+        ProbeTarget::Kafka(Upstream::Disabled(_)) => {
+            Check::new(name, |_| std::future::ready(false))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tonic_health::ServingStatus;
+
     use super::*;
-    use crate::config::get_test_config;
+    use crate::{
+        config::{GrpcConfig, get_test_config},
+        g_rpc::health::tests::grpc_stub,
+    };
+
+    #[tokio::test]
+    async fn all_required_checks_the_configured_devdb_endpoint() {
+        let stub = grpc_stub(true).await;
+        let mut config = get_test_config();
+        config.devdb = Upstream::Enabled(GrpcConfig {
+            host_addr: stub.url.clone(),
+        });
+        config.set_test_required_upstreams("devdb");
+        config.readiness_policy = ReadinessPolicy::AllRequired;
+
+        let (requirement, checks) = configured_checks(&config);
+        assert!(matches!(requirement, Requirement::All));
+        let [check] = checks.as_slice() else {
+            panic!("expected one required check, got {}", checks.len());
+        };
+        assert!(check.passes().await, "DevDB is serving");
+
+        stub.reporter
+            .set_service_status("", ServingStatus::NotServing)
+            .await;
+        assert!(!check.passes().await, "DevDB is not serving");
+    }
 
     #[test]
     fn any_upstream_selects_enabled_independent_backends() {

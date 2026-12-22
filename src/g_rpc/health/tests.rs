@@ -16,7 +16,7 @@ use tonic_health::{
     server::{HealthReporter, health_reporter},
 };
 
-pub(in crate::g_rpc) struct GrpcStub {
+pub(crate) struct GrpcStub {
     pub url: String,
     pub reporter: HealthReporter,
     pub connections: Arc<AtomicUsize>,
@@ -29,7 +29,7 @@ impl Drop for GrpcStub {
     }
 }
 
-pub(in crate::g_rpc) async fn grpc_stub(health: bool) -> GrpcStub {
+pub(crate) async fn grpc_stub(health: bool) -> GrpcStub {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let connections = Arc::new(AtomicUsize::new(0));
