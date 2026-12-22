@@ -22,7 +22,7 @@ async fn get(app: &Router, path: &str) -> Response {
 
 #[tokio::test]
 async fn routes_are_ready_after_initialization_without_requirements() {
-    let app = router(Requirement::All, Vec::new());
+    let app = router(0, Vec::new());
     assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK);
     let response = get(&app, "/readyz").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -31,7 +31,7 @@ async fn routes_are_ready_after_initialization_without_requirements() {
 
 #[tokio::test]
 async fn any_upstream_is_unready_without_checks() {
-    let app = router(Requirement::Any, Vec::new());
+    let app = router(1, Vec::new());
     assert_eq!(get(&app, "/healthz").await.status(), StatusCode::OK);
     assert_eq!(
         get(&app, "/readyz").await.status(),
@@ -82,7 +82,7 @@ async fn readiness_requires_all_checks_and_recovers_after_failure() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     let monitor = tokio::spawn(monitor(
-        Requirement::All,
+        checks.len(),
         checks,
         sender,
         Duration::from_millis(20),
@@ -120,12 +120,8 @@ async fn any_upstream_stays_ready_until_its_last_passing_check_fails() {
         get(&app, "/readyz").await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let monitor = tokio::spawn(monitor(
-        Requirement::Any,
-        checks,
-        sender,
-        Duration::from_millis(20),
-    ));
+    let monitor =
+        tokio::spawn(monitor(1, checks, sender, Duration::from_millis(20)));
 
     wait_for(&mut receiver, true).await;
     assert_eq!(get(&app, "/readyz").await.status(), StatusCode::OK);
@@ -143,8 +139,7 @@ async fn any_upstream_stays_ready_until_its_last_passing_check_fails() {
 async fn monitor_reports_failure_for_a_check_that_never_completes() {
     let checks = vec![Check::new("hanging", |_| pending())];
     let (sender, mut receiver) = watch::channel(Some(Instant::now()));
-    let monitor =
-        tokio::spawn(monitor(Requirement::All, checks, sender, CHECK_INTERVAL));
+    let monitor = tokio::spawn(monitor(1, checks, sender, CHECK_INTERVAL));
 
     wait_for(&mut receiver, false).await;
     monitor.abort();

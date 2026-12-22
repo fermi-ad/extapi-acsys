@@ -6,30 +6,31 @@ use crate::{
     config::{ExtapiGlobalConfig, ProbeTarget, ReadinessPolicy, Upstream},
     faas_api,
     g_rpc::{dpm, health as grpc},
-    health::{self, Check, Requirement},
+    health::{self, Check},
 };
 
 #[cfg(feature = "kafka")]
 mod kafka;
 
 pub(crate) fn router(config: &ExtapiGlobalConfig) -> Router {
-    let (requirement, checks) = configured_checks(config);
-    health::router(requirement, checks)
+    let (min_passing, checks) = configured_checks(config);
+    health::router(min_passing, checks)
 }
 
-fn configured_checks(config: &ExtapiGlobalConfig) -> (Requirement, Vec<Check>) {
+fn configured_checks(config: &ExtapiGlobalConfig) -> (usize, Vec<Check>) {
     match config.readiness_policy {
-        ReadinessPolicy::LocalOnly => (Requirement::All, Vec::new()),
+        ReadinessPolicy::LocalOnly => (0, Vec::new()),
         ReadinessPolicy::AnyUpstream => {
             let mut checks: Vec<_> =
                 independent_upstreams(config).map(make_check).collect();
             checks.push(Check::new("faas", |_| faas_api::is_ready()));
-            (Requirement::Any, checks)
+            (1, checks)
         }
-        ReadinessPolicy::AllRequired => (
-            Requirement::All,
-            config.required_upstreams().map(make_check).collect(),
-        ),
+        ReadinessPolicy::AllRequired => {
+            let checks: Vec<_> =
+                config.required_upstreams().map(make_check).collect();
+            (checks.len(), checks)
+        }
     }
 }
 
@@ -114,8 +115,8 @@ mod tests {
         config.set_test_required_upstreams("devdb");
         config.readiness_policy = ReadinessPolicy::AllRequired;
 
-        let (requirement, checks) = configured_checks(&config);
-        assert!(matches!(requirement, Requirement::All));
+        let (min_passing, checks) = configured_checks(&config);
+        assert_eq!(min_passing, checks.len());
         let [check] = checks.as_slice() else {
             panic!("expected one required check, got {}", checks.len());
         };

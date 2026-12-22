@@ -49,21 +49,6 @@ impl Check {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Requirement {
-    Any,
-    All,
-}
-
-impl Requirement {
-    fn is_met(self, total: usize, failed: usize) -> bool {
-        match self {
-            Self::Any => failed < total,
-            Self::All => failed == 0,
-        }
-    }
-}
-
 #[derive(Clone)]
 enum Readiness {
     Static(bool),
@@ -81,12 +66,12 @@ impl Readiness {
     }
 }
 
-pub(crate) fn router(requirement: Requirement, checks: Vec<Check>) -> Router {
+pub(crate) fn router(min_passing: usize, checks: Vec<Check>) -> Router {
     let readiness = if checks.is_empty() {
-        Readiness::Static(requirement.is_met(0, 0))
+        Readiness::Static(min_passing == 0)
     } else {
         let (sender, receiver) = watch::channel(None);
-        tokio::spawn(monitor(requirement, checks, sender, CHECK_INTERVAL));
+        tokio::spawn(monitor(min_passing, checks, sender, CHECK_INTERVAL));
         Readiness::Checking(receiver)
     };
     probe_routes(readiness)
@@ -114,7 +99,7 @@ fn response(healthy: bool) -> impl IntoResponse {
 }
 
 async fn monitor(
-    requirement: Requirement, checks: Vec<Check>,
+    min_passing: usize, checks: Vec<Check>,
     sender: watch::Sender<Option<Instant>>, interval: Duration,
 ) {
     let mut interval = time::interval(interval);
@@ -137,7 +122,7 @@ async fn monitor(
             .into_iter()
             .filter_map(|(name, passed)| (!passed).then_some(name))
             .collect();
-        let ready = requirement.is_met(checks.len(), failed.len());
+        let ready = checks.len() - failed.len() >= min_passing;
         sender.send_replace(ready.then(Instant::now));
         if previous.as_ref() != Some(&failed) {
             if failed.is_empty() {
