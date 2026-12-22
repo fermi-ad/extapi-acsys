@@ -179,6 +179,8 @@ pub struct ExtapiGlobalConfig {
 pub enum ProbeTarget<'a> {
     Grpc(&'a Upstream<GrpcConfig>),
     Dpm,
+    EpicsArchive,
+    Faas,
     #[cfg(feature = "kafka")]
     Kafka(&'a Upstream<KafkaConfig>),
 }
@@ -187,7 +189,7 @@ impl<'a> ProbeTarget<'a> {
     fn disabled_info(self) -> Option<&'a Disabled> {
         match self {
             Self::Grpc(upstream) => upstream.disabled_info(),
-            Self::Dpm => None,
+            Self::Dpm | Self::EpicsArchive | Self::Faas => None,
             #[cfg(feature = "kafka")]
             Self::Kafka(upstream) => upstream.disabled_info(),
         }
@@ -231,7 +233,7 @@ impl ExtapiGlobalConfig {
     /// the one list that startup logging and `REQUIRED_UPSTREAMS` share; add
     /// new upstreams here.
     fn upstreams(&self) -> Vec<(&'static str, ProbeTarget<'_>)> {
-        use ProbeTarget::{Dpm, Grpc};
+        use ProbeTarget::{Dpm, EpicsArchive, Faas, Grpc};
 
         vec![
             ("alarms_db", Grpc(&self.alarms_db)),
@@ -242,6 +244,8 @@ impl ExtapiGlobalConfig {
             ("clock", Grpc(&self.clock)),
             ("devdb", Grpc(&self.devdb)),
             ("dpm", Dpm),
+            ("epics_archive", EpicsArchive),
+            ("faas", Faas),
             ("mi8_autotune", Grpc(&self.mi8_autotune)),
             ("parameter_page", Grpc(&self.parameter_page)),
             ("tlg", Grpc(&self.tlg)),

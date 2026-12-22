@@ -4,7 +4,7 @@ use axum::Router;
 
 use crate::{
     config::{ExtapiGlobalConfig, ProbeTarget, ReadinessPolicy, Upstream},
-    faas_api,
+    epics_archive, faas_api,
     g_rpc::{dpm, health as grpc},
     health::{self, Check},
 };
@@ -21,10 +21,7 @@ fn configured_checks(config: &ExtapiGlobalConfig) -> (usize, Vec<Check>) {
     match config.readiness_policy {
         ReadinessPolicy::LocalOnly => (0, Vec::new()),
         ReadinessPolicy::AnyUpstream => {
-            let mut checks: Vec<_> =
-                independent_upstreams(config).map(make_check).collect();
-            checks.push(Check::new("faas", |_| faas_api::is_ready()));
-            (1, checks)
+            (1, independent_upstreams(config).map(make_check).collect())
         }
         ReadinessPolicy::AllRequired => {
             let checks: Vec<_> =
@@ -55,6 +52,10 @@ fn make_check((name, target): (&'static str, ProbeTarget<'_>)) -> Check {
                 async move { probe.is_ready().await }
             })
         }
+        ProbeTarget::EpicsArchive => {
+            Check::new(name, |_| epics_archive::is_ready())
+        }
+        ProbeTarget::Faas => Check::new(name, |_| faas_api::is_ready()),
         ProbeTarget::Grpc(Upstream::Enabled(config)) => {
             let host = config.host_addr.clone();
             Check::new(name, move |_| {
@@ -135,6 +136,8 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert!(names.contains(&"dpm"));
+        assert!(names.contains(&"epics_archive"));
+        assert!(names.contains(&"faas"));
         assert!(names.contains(&"devdb"));
         assert!(!names.contains(&"parameter_page"), "not configured");
         assert!(!names.contains(&"clock"), "cannot serve plots alone");

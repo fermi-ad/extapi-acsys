@@ -7,6 +7,7 @@ use tracing_subscriber::{
 };
 
 mod config;
+mod epics_archive;
 mod faas_api;
 mod g_rpc;
 mod graphql;

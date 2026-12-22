@@ -294,10 +294,21 @@ fn required_upstreams_deduplicate_enabled_keys() {
 
 #[test]
 #[serial]
-fn required_upstreams_select_dpm_target() {
-    let config = with_env(&["REQUIRED_UPSTREAMS"], Some("dpm"), global_config);
+fn required_upstreams_accept_built_in_endpoints_without_extra_configuration() {
+    let config = with_env(
+        &["REQUIRED_UPSTREAMS"],
+        Some("dpm,epics_archive,faas"),
+        global_config,
+    );
     let selected: Vec<_> = config.required_upstreams().collect();
-    assert!(matches!(selected.as_slice(), [("dpm", ProbeTarget::Dpm)]));
+    assert!(matches!(
+        selected.as_slice(),
+        [
+            ("dpm", ProbeTarget::Dpm),
+            ("epics_archive", ProbeTarget::EpicsArchive),
+            ("faas", ProbeTarget::Faas),
+        ]
+    ));
 }
 
 #[test]

@@ -73,7 +73,7 @@ To keep fail-fast behavior for upstreams a deployment cannot run without, list t
 REQUIRED_UPSTREAMS=devdb,unr,clock
 ```
 
-Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`, `blm`, `clock`, `devdb`, `dpm`, `mi8_autotune`, `parameter_page`, `tlg`, `unr`, `wscan`. If any listed upstream is missing its configuration, the service logs every missing variable and exits with a non-zero status. An unknown key is also a startup error, so a typo cannot silently drop a requirement. Unset or blank means nothing is required.
+Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`, `blm`, `clock`, `devdb`, `dpm`, `epics_archive`, `faas`, `mi8_autotune`, `parameter_page`, `tlg`, `unr`, `wscan`. If any listed upstream is missing its configuration, the service logs every missing variable and exits with a non-zero status. An unknown key is also a startup error, so a typo cannot silently drop a requirement. Unset or blank means nothing is required. `dpm`, `epics_archive`, and `faas` use built-in endpoints and need no environment variables.
 
 ### Health probes
 
@@ -83,7 +83,7 @@ Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`,
 - **`READINESS_POLICY=any-upstream`:** At least one checked upstream (required or optional) must pass.
 - **`READINESS_POLICY=all-required`:** Every upstream in `REQUIRED_UPSTREAMS` must pass. With an empty list, local initialization is enough.
 
-`REQUIRED_UPSTREAMS` is validated at startup under all three policies. An invalid `READINESS_POLICY` also fails startup. The gRPC checks use the standard health service when available; an unimplemented or auth-denied health RPC proves only HTTP/2 reachability, not application health. Kafka checks topic metadata without consuming messages.
+`REQUIRED_UPSTREAMS` is validated at startup under all three policies. An invalid `READINESS_POLICY` also fails startup. The gRPC checks use the standard health service when available; an unimplemented or auth-denied health RPC proves only HTTP/2 reachability, not application health. Kafka checks topic metadata without consuming messages. FaaS checks its read-only systems endpoint. `epics_archive` checks the retrieval app's `/ping` endpoint, not whether data is available for a particular device.
 
 ### Parameter pages
 
