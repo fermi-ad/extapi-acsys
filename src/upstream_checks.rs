@@ -1,34 +1,99 @@
 //! Wires validated upstream configuration to the gateway's readiness checks.
 
+use axum::Router;
+
 use crate::{
-    config::{ExtapiGlobalConfig, ProbeTarget, Upstream},
+    config::{ExtapiGlobalConfig, ProbeTarget, ReadinessPolicy, Upstream},
+    faas_api,
     g_rpc::{dpm, health as grpc},
-    health::Check,
+    health::{self, Check, Requirement},
 };
 
 #[cfg(feature = "kafka")]
 mod kafka;
 
-pub(crate) fn required(config: &ExtapiGlobalConfig) -> Vec<Check> {
-    config
-        .required_upstreams()
-        .map(|(name, target)| match target {
-            ProbeTarget::Dpm => Check::new(name, |_| dpm::is_ready()),
-            ProbeTarget::Grpc(Upstream::Enabled(config)) => {
-                let host = config.host_addr.clone();
-                Check::new(name, move |_| {
-                    let host = host.clone();
-                    async move { grpc::is_ready(&host).await }
-                })
-            }
-            #[cfg(feature = "kafka")]
-            ProbeTarget::Kafka(Upstream::Enabled(config)) => {
-                let config = config.clone();
-                Check::new(name, move |budget| {
-                    kafka::is_ready(config.clone(), budget)
-                })
-            }
-            _ => Check::new(name, |_| std::future::ready(false)),
-        })
-        .collect()
+pub(crate) fn router(config: &ExtapiGlobalConfig) -> Router {
+    match config.readiness_policy {
+        ReadinessPolicy::LocalOnly => {
+            health::router(Requirement::All, Vec::new())
+        }
+        ReadinessPolicy::AnyUpstream => {
+            let mut checks: Vec<_> =
+                independent_upstreams(config).map(make_check).collect();
+            checks.push(Check::new("faas", |_| faas_api::is_ready()));
+            health::router(Requirement::Any, checks)
+        }
+        ReadinessPolicy::AllRequired => health::router(
+            Requirement::All,
+            config.required_upstreams().map(make_check).collect(),
+        ),
+    }
+}
+
+fn independent_upstreams(
+    config: &ExtapiGlobalConfig,
+) -> impl Iterator<Item = (&'static str, ProbeTarget<'_>)> {
+    config.enabled_upstreams().filter(|(name, _)| match *name {
+        // Clock-backed plots also need DPM, which already qualifies on its own.
+        "clock" => false,
+        #[cfg(feature = "kafka")]
+        "alarms_kafka" => config.alarms_route_enabled(),
+        _ => true,
+    })
+}
+
+fn make_check((name, target): (&'static str, ProbeTarget<'_>)) -> Check {
+    match target {
+        ProbeTarget::Dpm => Check::new(name, |_| dpm::is_ready()),
+        ProbeTarget::Grpc(Upstream::Enabled(config)) => {
+            let host = config.host_addr.clone();
+            Check::new(name, move |_| {
+                let host = host.clone();
+                async move { grpc::is_ready(&host).await }
+            })
+        }
+        #[cfg(feature = "kafka")]
+        ProbeTarget::Kafka(Upstream::Enabled(config)) => {
+            let config = config.clone();
+            Check::new(name, move |budget| {
+                kafka::is_ready(config.clone(), budget)
+            })
+        }
+        _ => Check::new(name, |_| std::future::ready(false)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::get_test_config;
+
+    #[test]
+    fn any_upstream_selects_enabled_independent_backends() {
+        let config = get_test_config();
+        let names: Vec<_> = independent_upstreams(&config)
+            .map(|(name, _)| name)
+            .collect();
+        assert!(names.contains(&"dpm"));
+        assert!(names.contains(&"devdb"));
+        assert!(!names.contains(&"parameter_page"), "not configured");
+        assert!(!names.contains(&"clock"), "cannot serve plots alone");
+    }
+
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn kafka_only_counts_if_the_subscription_route_is_mounted() {
+        let mut config = get_test_config();
+        let selected = |config: &ExtapiGlobalConfig| {
+            independent_upstreams(config)
+                .any(|(name, _)| name == "alarms_kafka")
+        };
+        config.alarms_db = Upstream::disabled("Alarms DB", []);
+        assert!(
+            selected(&config),
+            "the alarms service still mounts the route"
+        );
+        config.alarms_svc = Upstream::disabled("Alarms service", []);
+        assert!(!selected(&config), "both alarms gRPC backends are disabled");
+    }
 }

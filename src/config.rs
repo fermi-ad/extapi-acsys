@@ -13,6 +13,28 @@ mod tests;
 /// Comma-separated list of upstream keys (the [`ExtapiGlobalConfig`] field
 /// names, e.g. `devdb,unr`) that must be configured for startup to succeed.
 const REQUIRED_UPSTREAMS_VAR: &str = "REQUIRED_UPSTREAMS";
+const READINESS_POLICY_VAR: &str = "READINESS_POLICY";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReadinessPolicy {
+    #[default]
+    LocalOnly,
+    AnyUpstream,
+    AllRequired,
+}
+
+impl ReadinessPolicy {
+    fn parse(value: Option<&str>) -> Result<Self, ConfigError> {
+        match value.map(str::trim) {
+            None | Some("" | "local-only") => Ok(Self::LocalOnly),
+            Some("any-upstream") => Ok(Self::AnyUpstream),
+            Some("all-required") => Ok(Self::AllRequired),
+            Some(value) => {
+                Err(ConfigError::InvalidReadinessPolicy(value.to_owned()))
+            }
+        }
+    }
+}
 
 /// Reads an env var, treating unset and blank values identically.
 fn read_var(name: &str) -> Option<String> {
@@ -33,19 +55,22 @@ fn is_https(url: &str) -> bool {
 /// Builds the global config from the environment.
 ///
 /// An upstream whose environment variable(s) are missing or blank is recorded
-/// as [`Upstream::Disabled`] and a warning is logged. Startup fails only for
-/// upstreams listed in `REQUIRED_UPSTREAMS`.
+/// as [`Upstream::Disabled`] and a warning is logged. Required upstreams and
+/// the readiness policy are validated before startup.
 pub fn get_global_config() -> Result<Arc<ExtapiGlobalConfig>, ConfigError> {
     let mut config = ExtapiGlobalConfig::from_env();
     config.log_disabled_features();
     config.required =
         config.check_required(read_var(REQUIRED_UPSTREAMS_VAR).as_deref())?;
+    config.readiness_policy =
+        ReadinessPolicy::parse(read_var(READINESS_POLICY_VAR).as_deref())?;
     Ok(Arc::new(config))
 }
 
-/// Startup failure caused by `REQUIRED_UPSTREAMS`.
+/// Startup failure caused by invalid readiness configuration.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
+    InvalidReadinessPolicy(String),
     /// Keys in `REQUIRED_UPSTREAMS` that name no known upstream. Rejected so
     /// a typo cannot silently turn a requirement off.
     UnknownRequiredUpstreams {
@@ -60,6 +85,10 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidReadinessPolicy(value) => write!(
+                f,
+                "invalid {READINESS_POLICY_VAR} {value:?}; expected local-only, any-upstream, or all-required"
+            ),
             Self::UnknownRequiredUpstreams { unknown, known } => write!(
                 f,
                 "{REQUIRED_UPSTREAMS_VAR} names unknown upstream(s): {}; \
@@ -124,6 +153,7 @@ pub fn get_test_config() -> ExtapiGlobalConfig {
         unr: grpc(),
         wscan: grpc(),
         required: Vec::new(),
+        readiness_policy: ReadinessPolicy::default(),
     }
 }
 
@@ -142,6 +172,7 @@ pub struct ExtapiGlobalConfig {
     pub unr: Upstream<GrpcConfig>,
     pub wscan: Upstream<GrpcConfig>,
     required: Vec<&'static str>,
+    pub(crate) readiness_policy: ReadinessPolicy,
 }
 
 #[derive(Clone, Copy)]
@@ -192,6 +223,7 @@ impl ExtapiGlobalConfig {
             unr: GrpcConfig::optional("UNR", "UNR_GRPC_HOST"),
             wscan: GrpcConfig::optional("Wire Scanner", "SCANNER_GRPC_HOST"),
             required: Vec::new(),
+            readiness_policy: ReadinessPolicy::default(),
         }
     }
 
@@ -224,6 +256,18 @@ impl ExtapiGlobalConfig {
         self.upstreams()
             .into_iter()
             .filter(|(name, _)| self.required.contains(name))
+    }
+
+    pub(crate) fn enabled_upstreams(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, ProbeTarget<'_>)> {
+        self.upstreams()
+            .into_iter()
+            .filter(|(_, target)| target.disabled_info().is_none())
+    }
+
+    pub(crate) fn alarms_route_enabled(&self) -> bool {
+        self.alarms_db.is_enabled() || self.alarms_svc.is_enabled()
     }
 
     /// Warns once per disabled upstream.

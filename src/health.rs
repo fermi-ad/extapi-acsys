@@ -49,16 +49,31 @@ impl Check {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Requirement {
+    Any,
+    All,
+}
+
+impl Requirement {
+    fn is_met(self, total: usize, failed: usize) -> bool {
+        match self {
+            Self::Any => failed < total,
+            Self::All => failed == 0,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Readiness {
-    LocalOnly,
+    Static(bool),
     Checking(watch::Receiver<Option<Instant>>),
 }
 
 impl Readiness {
     fn is_ready(&self) -> bool {
         match self {
-            Self::LocalOnly => true,
+            Self::Static(ready) => *ready,
             Self::Checking(last_success) => last_success
                 .borrow()
                 .is_some_and(|checked| checked.elapsed() < MAX_AGE),
@@ -66,12 +81,12 @@ impl Readiness {
     }
 }
 
-pub(crate) fn router(checks: Vec<Check>) -> Router {
+pub(crate) fn router(requirement: Requirement, checks: Vec<Check>) -> Router {
     let readiness = if checks.is_empty() {
-        Readiness::LocalOnly
+        Readiness::Static(requirement.is_met(0, 0))
     } else {
         let (sender, receiver) = watch::channel(None);
-        tokio::spawn(monitor(checks, sender, CHECK_INTERVAL));
+        tokio::spawn(monitor(requirement, checks, sender, CHECK_INTERVAL));
         Readiness::Checking(receiver)
     };
     probe_routes(readiness)
@@ -99,8 +114,8 @@ fn response(healthy: bool) -> impl IntoResponse {
 }
 
 async fn monitor(
-    checks: Vec<Check>, sender: watch::Sender<Option<Instant>>,
-    interval: Duration,
+    requirement: Requirement, checks: Vec<Check>,
+    sender: watch::Sender<Option<Instant>>, interval: Duration,
 ) {
     let mut interval = time::interval(interval);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -122,13 +137,13 @@ async fn monitor(
             .into_iter()
             .filter_map(|(name, passed)| (!passed).then_some(name))
             .collect();
-        let ready = failed.is_empty();
+        let ready = requirement.is_met(checks.len(), failed.len());
         sender.send_replace(ready.then(Instant::now));
         if previous.as_ref() != Some(&failed) {
-            if ready {
-                info!("required upstreams ready");
+            if failed.is_empty() {
+                info!("all readiness checks passed");
             } else {
-                warn!(?failed, "required upstreams not ready");
+                warn!(ready, ?failed, "readiness checks failed");
             }
             previous = Some(failed);
         }

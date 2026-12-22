@@ -39,7 +39,8 @@ The following variables exist for configuring the service at runtime:
 - `GRPC_ALARMS_SERVICE_HOST` -> Hostname for the Alarms gRPC service
 - `PARAMETER_PAGE_GRPC_HOST` -> URL of the parameter page gRPC service
 - `MI8_AUTOTUNE_GRPC_HOST` -> Hostname for the MI8 Autotune gRPC service
-- `REQUIRED_UPSTREAMS` -> Optional comma-separated list of upstreams that must be configured at startup and reachable for readiness (see below)
+- `READINESS_POLICY` -> `local-only` (default), `any-upstream`, or `all-required` (see below)
+- `REQUIRED_UPSTREAMS` -> Optional comma-separated list of upstreams that must be configured at startup; gates readiness under `all-required`
 - `RUST_LOG` -> The default logging environment variable from Rust. Can be configured to log specific crates/modules at different levels from the global default.
 - `SCANNER_GRPC_HOST` -> Hostname for the wire scanner gRPC service
 - `TLG_GRPC_HOST` -> Hostname for the TLG gRPC service
@@ -76,9 +77,13 @@ Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`,
 
 ### Health probes
 
-`GET /healthz` returns `200` if the HTTPS listener can serve the request, regardless of upstream status. `GET /readyz` returns `200` after initialization when nothing is required, or after a successful check of all `REQUIRED_UPSTREAMS`. It returns `503` while waiting for the first successful check, after a failed check, or when results are at least 30 seconds old. Checks run in the background every 10 seconds with a 2-second deadline. Neither endpoint requires authentication.
+`GET /healthz` returns `200` if the HTTPS listener can serve the request, regardless of upstream status. Neither probe requires authentication. `GET /readyz` uses cached checks that run every 10 seconds with a 2-second deadline. When checks are needed, it returns `503` before the policy first passes, when the latest results fail the policy, or when results are at least 30 seconds old.
 
-Setting `REQUIRED_UPSTREAMS=dpm` checks the same built-in pool ACSys uses and requires only one reachable member. No DPM environment variable is needed. A full pool outage removes the gateway from readiness but does not trigger a liveness restart. The gRPC checks use the standard health service when available; an unimplemented health RPC proves only HTTP/2 reachability, not application health. If Kafka is required, readiness checks metadata for the configured topic without consuming messages.
+- **`READINESS_POLICY=local-only` (default):** `/readyz` returns `200` after local initialization without checking upstream availability.
+- **`READINESS_POLICY=any-upstream`:** At least one checked upstream (required or optional) must pass.
+- **`READINESS_POLICY=all-required`:** Every upstream in `REQUIRED_UPSTREAMS` must pass. With an empty list, local initialization is enough.
+
+`REQUIRED_UPSTREAMS` is validated at startup under all three policies. An invalid `READINESS_POLICY` also fails startup. The gRPC checks use the standard health service when available; an unimplemented health RPC proves only HTTP/2 reachability, not application health. Kafka checks topic metadata without consuming messages.
 
 ### Parameter pages
 

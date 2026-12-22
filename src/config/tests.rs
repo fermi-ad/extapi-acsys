@@ -228,6 +228,72 @@ fn with_disabled_devdb_and_unr() -> ExtapiGlobalConfig {
 }
 
 #[test]
+fn readiness_policy_parses_explicit_values_and_defaults_to_local_only() {
+    for (value, expected) in [
+        (None, ReadinessPolicy::LocalOnly),
+        (Some("  "), ReadinessPolicy::LocalOnly),
+        (Some("local-only"), ReadinessPolicy::LocalOnly),
+        (Some("any-upstream"), ReadinessPolicy::AnyUpstream),
+        (Some("all-required"), ReadinessPolicy::AllRequired),
+    ] {
+        assert_eq!(ReadinessPolicy::parse(value), Ok(expected));
+    }
+}
+
+#[test]
+#[serial]
+fn all_policies_validate_required_upstreams_at_startup() {
+    for policy in [
+        None,
+        Some("local-only"),
+        Some("any-upstream"),
+        Some("all-required"),
+    ] {
+        let rejected = with_env(&["READINESS_POLICY"], policy, || {
+            with_env(&["DEVDB_GRPC_HOST"], None, || {
+                with_env(
+                    &["REQUIRED_UPSTREAMS"],
+                    Some("devdb"),
+                    get_global_config,
+                )
+            })
+        });
+        assert!(matches!(
+            rejected,
+            Err(ConfigError::MissingRequiredUpstreams(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn local_only_readiness_does_not_wait_for_required_upstreams() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let mut config = get_test_config();
+    config.required = config.check_required(Some("devdb")).unwrap();
+    let response = crate::upstream_checks::router(&config)
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[test]
+#[serial]
+fn invalid_readiness_policy_fails_startup() {
+    let result =
+        with_env(&["READINESS_POLICY"], Some("any"), get_global_config);
+    assert_eq!(
+        result.unwrap_err(),
+        ConfigError::InvalidReadinessPolicy("any".into())
+    );
+}
+
+#[test]
 fn required_upstreams_unset_or_blank_allows_everything_disabled() {
     let config = with_disabled_devdb_and_unr();
     assert_eq!(config.check_required(None), Ok(vec![]));
