@@ -9,7 +9,14 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream};
-use rust_grpc_lib::tonic::{service::Routes, transport::Server};
+use rust_grpc_lib::{
+    pool::get_channel,
+    tonic::{
+        Code, Request, Status,
+        service::{InterceptorLayer, Routes},
+        transport::Server,
+    },
+};
 use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 use tonic_health::{
     ServingStatus,
@@ -30,6 +37,10 @@ impl Drop for GrpcStub {
 }
 
 pub(crate) async fn grpc_stub(health: bool) -> GrpcStub {
+    serve_stub(health, None).await
+}
+
+async fn serve_stub(health: bool, rejection: Option<Code>) -> GrpcStub {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let connections = Arc::new(AtomicUsize::new(0));
@@ -43,7 +54,12 @@ pub(crate) async fn grpc_stub(health: bool) -> GrpcStub {
         }
     });
     let (reporter, service) = health_reporter();
-    let mut server = Server::builder();
+    let mut server = Server::builder().layer(InterceptorLayer::new(
+        move |request: Request<()>| match rejection {
+            Some(code) => Err(Status::new(code, "stub rejection")),
+            None => Ok(request),
+        },
+    ));
     let router = if health {
         server.add_service(service)
     } else {
@@ -61,9 +77,10 @@ pub(crate) async fn grpc_stub(health: bool) -> GrpcStub {
 }
 
 #[tokio::test]
-async fn honors_the_reported_serving_status() {
+async fn honors_serving_status_and_reuses_the_request_pool_connection() {
     let stub = grpc_stub(true).await;
     timeout(Duration::from_secs(2), async {
+        assert!(super::channel_is_ready(get_channel(&stub.url).unwrap()).await);
         assert!(super::is_ready(&stub.url).await);
         stub.reporter
             .set_service_status("", ServingStatus::NotServing)
@@ -72,4 +89,20 @@ async fn honors_the_reported_serving_status() {
     })
     .await
     .unwrap();
+    assert_eq!(stub.connections.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn auth_denials_count_as_reachable_but_unavailable_does_not() {
+    for (code, expected) in [
+        (Code::Unauthenticated, true),
+        (Code::PermissionDenied, true),
+        (Code::Unavailable, false),
+    ] {
+        let stub = serve_stub(true, Some(code)).await;
+        let ready = timeout(Duration::from_secs(2), super::is_ready(&stub.url))
+            .await
+            .unwrap();
+        assert_eq!(ready, expected, "health RPC returned {code:?}");
+    }
 }

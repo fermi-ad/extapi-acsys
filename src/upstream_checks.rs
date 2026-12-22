@@ -80,13 +80,29 @@ fn make_check((name, target): (&'static str, ProbeTarget<'_>)) -> Check {
 
 #[cfg(test)]
 mod tests {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
     use tonic_health::ServingStatus;
+    use tower::ServiceExt;
 
     use super::*;
     use crate::{
         config::{GrpcConfig, get_test_config},
         g_rpc::health::tests::grpc_stub,
     };
+
+    #[tokio::test]
+    async fn local_only_readiness_does_not_wait_for_required_upstreams() {
+        let mut config = get_test_config();
+        config.set_test_required_upstreams("devdb");
+        let response = router(&config)
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 
     #[tokio::test]
     async fn all_required_checks_the_configured_devdb_endpoint() {

@@ -83,7 +83,7 @@ Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`,
 - **`READINESS_POLICY=any-upstream`:** At least one checked upstream (required or optional) must pass.
 - **`READINESS_POLICY=all-required`:** Every upstream in `REQUIRED_UPSTREAMS` must pass. With an empty list, local initialization is enough.
 
-`REQUIRED_UPSTREAMS` is validated at startup under all three policies. An invalid `READINESS_POLICY` also fails startup. The gRPC checks use the standard health service when available; an unimplemented health RPC proves only HTTP/2 reachability, not application health. Kafka checks topic metadata without consuming messages.
+`REQUIRED_UPSTREAMS` is validated at startup under all three policies. An invalid `READINESS_POLICY` also fails startup. The gRPC checks use the standard health service when available; an unimplemented or auth-denied health RPC proves only HTTP/2 reachability, not application health. Kafka checks topic metadata without consuming messages.
 
 ### Parameter pages
 

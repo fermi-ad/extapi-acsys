@@ -265,23 +265,6 @@ fn all_policies_validate_required_upstreams_at_startup() {
     }
 }
 
-#[tokio::test]
-async fn local_only_readiness_does_not_wait_for_required_upstreams() {
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-    };
-    use tower::ServiceExt;
-
-    let mut config = get_test_config();
-    config.required = config.check_required(Some("devdb")).unwrap();
-    let response = crate::upstream_checks::router(&config)
-        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-}
-
 #[test]
 #[serial]
 fn invalid_readiness_policy_fails_startup() {

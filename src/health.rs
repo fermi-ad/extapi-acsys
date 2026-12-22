@@ -142,8 +142,14 @@ async fn monitor(
         if previous.as_ref() != Some(&failed) {
             if failed.is_empty() {
                 info!("all readiness checks passed");
+            } else if ready {
+                info!(
+                    ready,
+                    ?failed,
+                    "readiness policy met with some failing checks"
+                );
             } else {
-                warn!(ready, ?failed, "readiness checks failed");
+                warn!(ready, ?failed, "readiness policy not met");
             }
             previous = Some(failed);
         }
