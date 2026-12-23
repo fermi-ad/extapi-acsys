@@ -24,6 +24,7 @@ futures = "0.3"
 futures-util = "0.3"
 headers = "0.4"
 http = "1"
+http-body-util = "0.1"
 rdkafka = { version = "0.40", optional = true, default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls", "json"] }
 rust-env-var-lib = { git = "https://github.com/fermi-ad/rust-env-var-lib", tag = "v1.2.1" }
@@ -35,6 +36,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = "0.7"
 tonic-health = "0.14"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["cors", "compression-deflate", "decompression-deflate"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -43,7 +45,6 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 rust-pubsub-lib = { git = "https://github.com/fermi-ad/rust-pubsub-lib", tag = "v10.0.2", features = ["testing-utils"] }
 serial_test = "4"
-tower = "0.5"
 
 [profile.release]
 incremental = false

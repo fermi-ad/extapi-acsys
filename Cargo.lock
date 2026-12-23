@@ -848,6 +848,7 @@ dependencies = [
  "futures-util",
  "headers",
  "http",
+ "http-body-util",
  "rdkafka",
  "reqwest",
  "rust-env-var-lib 1.2.1",

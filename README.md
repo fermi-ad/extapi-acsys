@@ -80,10 +80,12 @@ Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`,
 `GET /healthz` returns `200` if the HTTPS listener can serve the request, regardless of upstream status. Neither probe requires authentication. `GET /readyz` uses cached checks that run every 10 seconds with a 2-second deadline. When checks are needed, it returns `503` before the policy first passes, when the latest results fail the policy, or when results are at least 30 seconds old.
 
 - **`READINESS_POLICY=local-only` (default):** `/readyz` returns `200` after local initialization without checking upstream availability.
-- **`READINESS_POLICY=any-upstream`:** At least one checked upstream (required or optional) must pass.
+- **`READINESS_POLICY=any-upstream`:** At least one checked upstream (required or optional) must pass, with a few exceptions noted below.
 - **`READINESS_POLICY=all-required`:** Every upstream in `REQUIRED_UPSTREAMS` must pass. With an empty list, local initialization is enough.
 
-`REQUIRED_UPSTREAMS` is validated at startup under all three policies. An invalid `READINESS_POLICY` also fails startup. The gRPC checks use the standard health service when available; an unimplemented or auth-denied health RPC proves only HTTP/2 reachability, not application health. Kafka checks topic metadata without consuming messages. FaaS checks its read-only systems endpoint. `epics_archive` checks the retrieval app's `/ping` endpoint, not whether data is available for a particular device.
+Notable `any-upstream` exceptions: Clock does not count on its own because it's only exposed indirectly via the triggered plots API, and triggered plots also require DPM to succeed. Kafka counts only when `/alarms` is mounted: at least one alarms gRPC backend must be configured, but it does not need to be healthy for the Kafka subscription to work.
+
+`REQUIRED_UPSTREAMS` is validated at startup under all three policies. An invalid `READINESS_POLICY` also fails startup. The gRPC checks use the standard health service when available; an explicit gRPC `UNIMPLEMENTED`, `UNAUTHENTICATED`, or `PERMISSION_DENIED` status proves reachability, not application health. HTTP-only errors do not count. Kafka checks topic metadata without consuming messages. FaaS checks its read-only systems endpoint. `epics_archive` checks the retrieval app's `/ping` endpoint, not whether data is available for a particular device.
 
 ### Parameter pages
 

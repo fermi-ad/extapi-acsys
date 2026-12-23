@@ -8,7 +8,13 @@ use std::{
     time::Duration,
 };
 
+use axum::{
+    Router,
+    body::Body,
+    http::{HeaderValue, StatusCode, header::CONTENT_TYPE},
+};
 use futures_util::{StreamExt, stream};
+use http_body_util::BodyExt;
 use rust_grpc_lib::{
     pool::get_channel,
     tonic::{
@@ -93,8 +99,9 @@ async fn honors_serving_status_and_reuses_the_request_pool_connection() {
 }
 
 #[tokio::test]
-async fn auth_denials_count_as_reachable_but_unavailable_does_not() {
+async fn explicit_fallback_statuses_count_as_reachable() {
     for (code, expected) in [
+        (Code::Unimplemented, true),
         (Code::Unauthenticated, true),
         (Code::PermissionDenied, true),
         (Code::Unavailable, false),
@@ -105,4 +112,41 @@ async fn auth_denials_count_as_reachable_but_unavailable_does_not() {
             .unwrap();
         assert_eq!(ready, expected, "health RPC returned {code:?}");
     }
+}
+
+#[tokio::test]
+async fn empty_http2_errors_do_not_count_as_grpc_replies() {
+    for status in [
+        StatusCode::NOT_FOUND,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+    ] {
+        let app = Router::new().fallback(move || async move { status });
+        assert!(
+            !probe_http2(app).await,
+            "empty HTTP/2 {status} counted as ready"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grpc_status_in_http2_trailers_counts_as_reachable() {
+    let app = Router::new().fallback(|| async {
+        let trailers = [(Status::GRPC_STATUS, HeaderValue::from_static("12"))]
+            .into_iter()
+            .collect();
+        let body = Body::empty().with_trailers(async { Some(Ok(trailers)) });
+        ([(CONTENT_TYPE, "application/grpc")], Body::new(body))
+    });
+    assert!(probe_http2(app).await);
+}
+
+async fn probe_http2(app: Router) -> bool {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = axum_server::from_tcp(listener.into_std().unwrap()).unwrap();
+    let task = tokio::spawn(server.serve(app.into_make_service()));
+    let result = timeout(Duration::from_secs(2), super::is_ready(&url)).await;
+    task.abort();
+    result.unwrap()
 }
