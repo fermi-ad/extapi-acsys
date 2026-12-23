@@ -1,4 +1,4 @@
-use crate::graphql::auth_handlers::AuthInfo;
+use crate::{faas_api, graphql::auth_handlers::AuthInfo};
 use async_graphql::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -92,7 +92,7 @@ impl FaasQueries {
         use futures::TryFutureExt;
         info!("Made it to Retrieve systems");
 
-        let m = reqwest::get("https://ad-services.fnal.gov/faas/systems")
+        let m = reqwest::get(faas_api::SYSTEMS_URL)
             .and_then(|r| r.json::<HashMap<String, String>>())
             .await
             .unwrap_or_default();

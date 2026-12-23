@@ -7,8 +7,12 @@ use tracing_subscriber::{
 };
 
 mod config;
+mod epics_archive;
+mod faas_api;
 mod g_rpc;
 mod graphql;
+mod health;
+mod upstream_checks;
 
 #[derive(Parser)]
 #[command(about = "GraphQL API server")]

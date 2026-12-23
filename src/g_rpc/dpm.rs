@@ -1,10 +1,18 @@
-use super::proto::{
-    common::device,
-    services::daq::{
-        ReadingList, ReadingReply, Setting, SettingList, SettingReply,
-        daq_client::DaqClient,
+//! ACSys acquisition and settings client for the shared DPM pool.
+
+use std::sync::Arc;
+
+use super::{
+    health,
+    proto::{
+        common::device,
+        services::daq::{
+            ReadingList, ReadingReply, Setting, SettingList, SettingReply,
+            daq_client::DaqClient,
+        },
     },
 };
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use rust_grpc_lib::tonic::{
     self,
     transport::{Channel, Endpoint, Error},
@@ -18,31 +26,69 @@ type TonicStreamResult<T> =
     Result<tonic::Response<tonic::Streaming<T>>, tonic::Status>;
 type _TonicQueryResult<T> = Result<T, tonic::Status>;
 
+#[cfg(test)]
+mod tests;
+
+const DPM_HOSTS: [&str; 14] = [
+    "http://dce01:50051",
+    "http://dce02:50051",
+    "http://dce03:50051",
+    "http://dce04:50051",
+    "http://dce05:50051",
+    "http://dce06:50051",
+    "http://dce07:50051",
+    "http://dce08:50051",
+    "http://dce09:50051",
+    "http://dce10:50051",
+    "http://dce11:50051",
+    "http://dce12:50051",
+    "http://dce13:50051",
+    "http://dce14:50051",
+];
+
 // Builds a sharable connection to the DPM pool. All instances will use the
 // same connection.
 
 pub async fn build_connection() -> Result<Connection, Error> {
-    const HOSTS: [&str; 14] = [
-        "http://dce01:50051",
-        "http://dce02:50051",
-        "http://dce03:50051",
-        "http://dce04:50051",
-        "http://dce05:50051",
-        "http://dce06:50051",
-        "http://dce07:50051",
-        "http://dce08:50051",
-        "http://dce09:50051",
-        "http://dce10:50051",
-        "http://dce11:50051",
-        "http://dce12:50051",
-        "http://dce13:50051",
-        "http://dce14:50051",
-    ];
-
-    let endpoints = HOSTS.iter().map(|h| Endpoint::from_static(h));
+    let endpoints = DPM_HOSTS.iter().map(|h| Endpoint::from_static(h));
     let channel = Channel::balance_list(endpoints);
 
     Ok(Connection(DaqClient::new(channel)))
+}
+
+#[derive(Clone)]
+pub(crate) struct ReadinessProbe {
+    channels: Arc<[Channel]>,
+}
+
+impl ReadinessProbe {
+    pub(crate) fn new() -> Self {
+        Self::from_endpoints(DPM_HOSTS.into_iter().map(Endpoint::from_static))
+    }
+
+    fn from_endpoints(endpoints: impl IntoIterator<Item = Endpoint>) -> Self {
+        Self {
+            channels: endpoints
+                .into_iter()
+                .map(|endpoint| endpoint.connect_lazy())
+                .collect(),
+        }
+    }
+
+    pub(crate) async fn is_ready(&self) -> bool {
+        let mut checks: FuturesUnordered<_> = self
+            .channels
+            .iter()
+            .cloned()
+            .map(health::channel_is_ready)
+            .collect();
+        while let Some(passed) = checks.next().await {
+            if passed {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[instrument(skip(conn, jwt, devices))]

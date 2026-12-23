@@ -17,6 +17,7 @@ use tracing::{error, info, instrument, warn};
 
 use crate::{
     config::ExtapiGlobalConfig,
+    epics_archive::RETRIEVAL_URL,
     g_rpc::{
         clock, devdb,
         dpm::{self, Connection},
@@ -687,12 +688,8 @@ impl ACSysSubscriptions {
         device: &str, start_time: f64, end_time: f64,
     ) -> Result<impl Stream<Item = global::DataReply> + Send + 'static + Unpin>
     {
-        const BASE_URL: &str =
-            "http://archiver1.fnal.gov:17668/retrieval/data/getData.json";
-
         let request_url = format!(
-            "{}?pv={}&from={}&to={}",
-            BASE_URL,
+            "{RETRIEVAL_URL}/data/getData.json?pv={}&from={}&to={}",
             device_name(device),
             to_iso(start_time.min(end_time)),
             to_iso(end_time.max(start_time))

@@ -1,1 +1,9 @@
-target
+# Rust
+/target/
+
+# VS Code
+/.vscode/
+/*.code-workspace
+
+# AI tools
+/plans/

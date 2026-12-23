@@ -60,6 +60,7 @@ fn global_config_populates_when_all_vals_present() {
         tlg,
         unr,
         wscan,
+        ..
     } = &*get_global_config().expect("config is valid");
 
     assert_eq!(enabled(alarms_db).host_addr, "test host");
@@ -227,16 +228,87 @@ fn with_disabled_devdb_and_unr() -> ExtapiGlobalConfig {
 }
 
 #[test]
-fn required_upstreams_unset_or_blank_allows_everything_disabled() {
-    let config = with_disabled_devdb_and_unr();
-    assert_eq!(config.check_required(None), Ok(()));
-    assert_eq!(config.check_required(Some(" , ")), Ok(()));
+fn readiness_policy_parses_explicit_values_and_defaults_to_local_only() {
+    for (value, expected) in [
+        (None, ReadinessPolicy::LocalOnly),
+        (Some("  "), ReadinessPolicy::LocalOnly),
+        (Some("local-only"), ReadinessPolicy::LocalOnly),
+        (Some("any-upstream"), ReadinessPolicy::AnyUpstream),
+        (Some("all-required"), ReadinessPolicy::AllRequired),
+    ] {
+        assert_eq!(ReadinessPolicy::parse(value), Ok(expected));
+    }
 }
 
 #[test]
-fn required_upstreams_pass_when_listed_upstreams_are_enabled() {
+#[serial]
+fn all_policies_validate_required_upstreams_at_startup() {
+    for policy in [
+        None,
+        Some("local-only"),
+        Some("any-upstream"),
+        Some("all-required"),
+    ] {
+        let rejected = with_env(&["READINESS_POLICY"], policy, || {
+            with_env(&["DEVDB_GRPC_HOST"], None, || {
+                with_env(
+                    &["REQUIRED_UPSTREAMS"],
+                    Some("devdb"),
+                    get_global_config,
+                )
+            })
+        });
+        assert!(matches!(
+            rejected,
+            Err(ConfigError::MissingRequiredUpstreams(_))
+        ));
+    }
+}
+
+#[test]
+#[serial]
+fn invalid_readiness_policy_fails_startup() {
+    let result =
+        with_env(&["READINESS_POLICY"], Some("any"), get_global_config);
+    assert_eq!(
+        result.unwrap_err(),
+        ConfigError::InvalidReadinessPolicy("any".into())
+    );
+}
+
+#[test]
+fn required_upstreams_unset_or_blank_allows_everything_disabled() {
     let config = with_disabled_devdb_and_unr();
-    assert_eq!(config.check_required(Some("blm, clock")), Ok(()));
+    assert_eq!(config.check_required(None), Ok(vec![]));
+    assert_eq!(config.check_required(Some(" , ")), Ok(vec![]));
+}
+
+#[test]
+fn required_upstreams_deduplicate_enabled_keys() {
+    let config = with_disabled_devdb_and_unr();
+    assert_eq!(
+        config.check_required(Some("blm, clock, blm")),
+        Ok(vec!["blm", "clock"])
+    );
+}
+
+#[test]
+#[serial]
+fn required_upstreams_accept_built_in_endpoints_without_extra_configuration() {
+    let config = with_env(
+        &["REQUIRED_UPSTREAMS"],
+        Some("dpm,epics_archive,faas"),
+        global_config,
+    );
+    let selected: Vec<_> = config.required_upstreams().collect();
+    assert!(matches!(
+        selected.as_slice(),
+        [
+            ("dpm", ProbeTarget::Dpm),
+            ("epics_archive", ProbeTarget::EpicsArchive),
+            ("faas", ProbeTarget::Faas),
+        ]
+    ));
 }
 
 #[test]

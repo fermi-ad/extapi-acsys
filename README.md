@@ -34,13 +34,13 @@ The following variables exist for configuring the service at runtime:
 - `BLM_GRPC_HOST` -> Hostname for the BLM gRPC service
 - `CLOCK_GRPC_HOST` -> Hostname for the clock gRPC service
 - `DEVDB_GRPC_HOST` -> Hostname for the DevDB gRPC service
-- `DPM_GRPC_HOST` -> Hostname for the DPM gRPC service
 - `GRAPHQL_PORT` -> Port for clients to connect via GraphQL to this service
 - `GRPC_ALARMS_DB_HOST` -> Hostname for the Alarms DB Access gRPC service
 - `GRPC_ALARMS_SERVICE_HOST` -> Hostname for the Alarms gRPC service
 - `PARAMETER_PAGE_GRPC_HOST` -> URL of the parameter page gRPC service
 - `MI8_AUTOTUNE_GRPC_HOST` -> Hostname for the MI8 Autotune gRPC service
-- `REQUIRED_UPSTREAMS` -> Optional comma-separated list of upstreams that must be configured for the service to start (see below)
+- `READINESS_POLICY` -> `local-only` (default), `any-upstream`, or `all-required` (see below)
+- `REQUIRED_UPSTREAMS` -> Optional comma-separated list of upstreams that must be configured at startup; gates readiness under `all-required`
 - `RUST_LOG` -> The default logging environment variable from Rust. Can be configured to log specific crates/modules at different levels from the global default.
 - `SCANNER_GRPC_HOST` -> Hostname for the wire scanner gRPC service
 - `TLG_GRPC_HOST` -> Hostname for the TLG gRPC service
@@ -73,7 +73,19 @@ To keep fail-fast behavior for upstreams a deployment cannot run without, list t
 REQUIRED_UPSTREAMS=devdb,unr,clock
 ```
 
-Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`, `blm`, `clock`, `devdb`, `mi8_autotune`, `parameter_page`, `tlg`, `unr`, `wscan`. If any listed upstream is missing, the service logs every missing variable and exits with a non-zero status. An unknown key is also a startup error, so a typo cannot silently drop a requirement. Unset or blank means nothing is required.
+Keys: `alarms_db`, `alarms_kafka` (only with the `kafka` feature), `alarms_svc`, `blm`, `clock`, `devdb`, `dpm`, `epics_archive`, `faas`, `mi8_autotune`, `parameter_page`, `tlg`, `unr`, `wscan`. If any listed upstream is missing its configuration, the service logs every missing variable and exits with a non-zero status. An unknown key is also a startup error, so a typo cannot silently drop a requirement. Unset or blank means nothing is required. `dpm`, `epics_archive`, and `faas` use built-in endpoints and need no environment variables.
+
+### Health probes
+
+`GET /healthz` returns `200` if the HTTPS listener can serve the request, regardless of upstream status. Neither probe requires authentication. `GET /readyz` uses cached checks that run every 10 seconds with a 2-second deadline. When checks are needed, it returns `503` before the policy first passes, when the latest results fail the policy, or when results are at least 30 seconds old.
+
+- **`READINESS_POLICY=local-only` (default):** `/readyz` returns `200` after local initialization without checking upstream availability.
+- **`READINESS_POLICY=any-upstream`:** At least one checked upstream (required or optional) must pass, with a few exceptions noted below.
+- **`READINESS_POLICY=all-required`:** Every upstream in `REQUIRED_UPSTREAMS` must pass. With an empty list, local initialization is enough.
+
+Notable `any-upstream` exceptions: Clock does not count on its own because it's only exposed indirectly via the triggered plots API, and triggered plots also require DPM to succeed. Kafka counts only when `/alarms` is mounted: at least one alarms gRPC backend must be configured, but it does not need to be healthy for the Kafka subscription to work.
+
+`REQUIRED_UPSTREAMS` is validated at startup under all three policies. An invalid `READINESS_POLICY` also fails startup. The gRPC checks use the standard health service when available; an explicit gRPC `UNIMPLEMENTED`, `UNAUTHENTICATED`, or `PERMISSION_DENIED` status proves reachability, not application health. HTTP-only errors do not count. Kafka checks topic metadata without consuming messages. FaaS checks its read-only systems endpoint. `epics_archive` checks the retrieval app's `/ping` endpoint, not whether data is available for a particular device.
 
 ### Parameter pages
 

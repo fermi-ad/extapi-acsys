@@ -1,3 +1,5 @@
+//! Gateway configuration and the validated list of dependencies that gate readiness.
+
 use std::{error::Error, fmt, sync::Arc};
 
 use rust_env_var_lib::env_var;
@@ -11,6 +13,28 @@ mod tests;
 /// Comma-separated list of upstream keys (the [`ExtapiGlobalConfig`] field
 /// names, e.g. `devdb,unr`) that must be configured for startup to succeed.
 const REQUIRED_UPSTREAMS_VAR: &str = "REQUIRED_UPSTREAMS";
+const READINESS_POLICY_VAR: &str = "READINESS_POLICY";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReadinessPolicy {
+    #[default]
+    LocalOnly,
+    AnyUpstream,
+    AllRequired,
+}
+
+impl ReadinessPolicy {
+    fn parse(value: Option<&str>) -> Result<Self, ConfigError> {
+        match value.map(str::trim) {
+            None | Some("" | "local-only") => Ok(Self::LocalOnly),
+            Some("any-upstream") => Ok(Self::AnyUpstream),
+            Some("all-required") => Ok(Self::AllRequired),
+            Some(value) => {
+                Err(ConfigError::InvalidReadinessPolicy(value.to_owned()))
+            }
+        }
+    }
+}
 
 /// Reads an env var, treating unset and blank values identically.
 fn read_var(name: &str) -> Option<String> {
@@ -31,18 +55,22 @@ fn is_https(url: &str) -> bool {
 /// Builds the global config from the environment.
 ///
 /// An upstream whose environment variable(s) are missing or blank is recorded
-/// as [`Upstream::Disabled`] and a warning is logged. Startup fails only for
-/// upstreams listed in `REQUIRED_UPSTREAMS`.
+/// as [`Upstream::Disabled`] and a warning is logged. Required upstreams and
+/// the readiness policy are validated before startup.
 pub fn get_global_config() -> Result<Arc<ExtapiGlobalConfig>, ConfigError> {
-    let config = ExtapiGlobalConfig::from_env();
+    let mut config = ExtapiGlobalConfig::from_env();
     config.log_disabled_features();
-    config.check_required(read_var(REQUIRED_UPSTREAMS_VAR).as_deref())?;
+    config.required =
+        config.check_required(read_var(REQUIRED_UPSTREAMS_VAR).as_deref())?;
+    config.readiness_policy =
+        ReadinessPolicy::parse(read_var(READINESS_POLICY_VAR).as_deref())?;
     Ok(Arc::new(config))
 }
 
-/// Startup failure caused by `REQUIRED_UPSTREAMS`.
+/// Startup failure caused by invalid readiness configuration.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
+    InvalidReadinessPolicy(String),
     /// Keys in `REQUIRED_UPSTREAMS` that name no known upstream. Rejected so
     /// a typo cannot silently turn a requirement off.
     UnknownRequiredUpstreams {
@@ -57,6 +85,10 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidReadinessPolicy(value) => write!(
+                f,
+                "invalid {READINESS_POLICY_VAR} {value:?}; expected local-only, any-upstream, or all-required"
+            ),
             Self::UnknownRequiredUpstreams { unknown, known } => write!(
                 f,
                 "{REQUIRED_UPSTREAMS_VAR} names unknown upstream(s): {}; \
@@ -120,6 +152,8 @@ pub fn get_test_config() -> ExtapiGlobalConfig {
         tlg: grpc(),
         unr: grpc(),
         wscan: grpc(),
+        required: Vec::new(),
+        readiness_policy: ReadinessPolicy::default(),
     }
 }
 
@@ -137,6 +171,29 @@ pub struct ExtapiGlobalConfig {
     pub tlg: Upstream<GrpcConfig>,
     pub unr: Upstream<GrpcConfig>,
     pub wscan: Upstream<GrpcConfig>,
+    required: Vec<&'static str>,
+    pub(crate) readiness_policy: ReadinessPolicy,
+}
+
+#[derive(Clone, Copy)]
+pub enum ProbeTarget<'a> {
+    Grpc(&'a Upstream<GrpcConfig>),
+    Dpm,
+    EpicsArchive,
+    Faas,
+    #[cfg(feature = "kafka")]
+    Kafka(&'a Upstream<KafkaConfig>),
+}
+
+impl<'a> ProbeTarget<'a> {
+    fn disabled_info(self) -> Option<&'a Disabled> {
+        match self {
+            Self::Grpc(upstream) => upstream.disabled_info(),
+            Self::Dpm | Self::EpicsArchive | Self::Faas => None,
+            #[cfg(feature = "kafka")]
+            Self::Kafka(upstream) => upstream.disabled_info(),
+        }
+    }
 }
 
 impl ExtapiGlobalConfig {
@@ -167,44 +224,76 @@ impl ExtapiGlobalConfig {
             tlg: GrpcConfig::optional("TLG", "TLG_GRPC_HOST"),
             unr: GrpcConfig::optional("UNR", "UNR_GRPC_HOST"),
             wscan: GrpcConfig::optional("Wire Scanner", "SCANNER_GRPC_HOST"),
+            required: Vec::new(),
+            readiness_policy: ReadinessPolicy::default(),
         }
     }
 
-    /// Every upstream as `(REQUIRED_UPSTREAMS key, disabled reason)`. This is
+    /// Every upstream as `(REQUIRED_UPSTREAMS key, probe target)`. This is
     /// the one list that startup logging and `REQUIRED_UPSTREAMS` share; add
     /// new upstreams here.
-    fn upstreams(&self) -> Vec<(&'static str, Option<&Disabled>)> {
+    fn upstreams(&self) -> Vec<(&'static str, ProbeTarget<'_>)> {
+        use ProbeTarget::{Dpm, EpicsArchive, Faas, Grpc};
+
         vec![
-            ("alarms_db", self.alarms_db.disabled_info()),
+            ("alarms_db", Grpc(&self.alarms_db)),
             #[cfg(feature = "kafka")]
-            ("alarms_kafka", self.alarms_kafka.disabled_info()),
-            ("alarms_svc", self.alarms_svc.disabled_info()),
-            ("blm", self.blm.disabled_info()),
-            ("clock", self.clock.disabled_info()),
-            ("devdb", self.devdb.disabled_info()),
-            ("mi8_autotune", self.mi8_autotune.disabled_info()),
-            ("parameter_page", self.parameter_page.disabled_info()),
-            ("tlg", self.tlg.disabled_info()),
-            ("unr", self.unr.disabled_info()),
-            ("wscan", self.wscan.disabled_info()),
+            ("alarms_kafka", ProbeTarget::Kafka(&self.alarms_kafka)),
+            ("alarms_svc", Grpc(&self.alarms_svc)),
+            ("blm", Grpc(&self.blm)),
+            ("clock", Grpc(&self.clock)),
+            ("devdb", Grpc(&self.devdb)),
+            ("dpm", Dpm),
+            ("epics_archive", EpicsArchive),
+            ("faas", Faas),
+            ("mi8_autotune", Grpc(&self.mi8_autotune)),
+            ("parameter_page", Grpc(&self.parameter_page)),
+            ("tlg", Grpc(&self.tlg)),
+            ("unr", Grpc(&self.unr)),
+            ("wscan", Grpc(&self.wscan)),
         ]
+    }
+
+    pub fn required_upstreams(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, ProbeTarget<'_>)> {
+        self.upstreams()
+            .into_iter()
+            .filter(|(name, _)| self.required.contains(name))
+    }
+
+    pub(crate) fn enabled_upstreams(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, ProbeTarget<'_>)> {
+        self.upstreams()
+            .into_iter()
+            .filter(|(_, target)| target.disabled_info().is_none())
+    }
+
+    pub(crate) fn alarms_route_enabled(&self) -> bool {
+        self.alarms_db.is_enabled() || self.alarms_svc.is_enabled()
     }
 
     /// Warns once per disabled upstream.
     fn log_disabled_features(&self) {
         self.upstreams()
             .into_iter()
-            .filter_map(|(_, disabled)| disabled)
+            .filter_map(|(_, target)| target.disabled_info())
             .for_each(Disabled::warn);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_required_upstreams(&mut self, required: &str) {
+        self.required = self.check_required(Some(required)).unwrap();
     }
 
     /// Fails if `required` (a `REQUIRED_UPSTREAMS` value) names an unknown
     /// key, or an upstream that is disabled. Reports every problem at once.
     fn check_required(
         &self, required: Option<&str>,
-    ) -> Result<(), ConfigError> {
+    ) -> Result<Vec<&'static str>, ConfigError> {
         let Some(required) = required else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let upstreams = self.upstreams();
         let keys: Vec<&str> = required
@@ -225,13 +314,16 @@ impl ExtapiGlobalConfig {
             });
         }
 
-        let missing: Vec<Disabled> = upstreams
+        let selected: Vec<_> = upstreams
             .into_iter()
             .filter(|(name, _)| keys.contains(name))
-            .filter_map(|(_, disabled)| disabled.cloned())
+            .collect();
+        let missing: Vec<Disabled> = selected
+            .iter()
+            .filter_map(|(_, target)| target.disabled_info().cloned())
             .collect();
         if missing.is_empty() {
-            Ok(())
+            Ok(selected.into_iter().map(|(name, _)| name).collect())
         } else {
             Err(ConfigError::MissingRequiredUpstreams(missing))
         }
